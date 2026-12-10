@@ -145,8 +145,7 @@ paru inara-git
 ### Debian, Ubuntu etc
 
 ```bash
-sudo apt install libavcodec-dev libavfilter-dev libavformat-dev \
-        libavutil-dev libavdevice-dev libdrm-dev libpipewire-0.3-dev libgl1 libegl1 libwayland-client0 libwayland-cursor0 \
+sudo apt install libdrm-dev libpipewire-0.3-dev libgl1 libegl1 libwayland-client0 libwayland-cursor0 \
         libwayland-egl1 libx11-6 libxcursor1 libxrandr2 libxinerama1 libxi6
 make
 ```
@@ -184,6 +183,8 @@ Stop with:
 
 ## Security (Linux)
 
+### Input
+
 To act as a trackpad or tablet, Inara requires access to `uinput`.  You have three options
 for getting this:
 1. Run with `sudo`. (You'll be prompted to do this if necessary.)
@@ -194,6 +195,8 @@ for getting this:
 3. Grant a more limited set of permissions to just this program permanently:
 
    `sudo /sbin/setcap cap_sys_admin,cap_dac_override,cap_setpcap=p /path/to/inara`
+
+### Video capture
 
 To capture video via KMS, Inara requires `sys_admin` permission.  Options for this:
 1. Disable video with `inara --video-source none`
@@ -206,3 +209,9 @@ If you installed the Debian or Arch package, setcap will be done automatically. 
 tarball, run `inara_gui` and press 'fix permissions' to run setcap.
 
 If you are capturing video via pipewire then Inara doesn't need this permission and will drop it automatically.
+
+### Video encoding
+
+To encode video from pipewire using VAAPI, you need to add your user to the render group:
+
+   `sudo usermod -aG render $USER`

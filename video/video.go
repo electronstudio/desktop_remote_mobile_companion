@@ -59,6 +59,17 @@ type Config struct {
 	// Windows ddagrab backend (ddagrab always captures the primary display).
 	CardPath string
 
+	// Display selects which monitor to capture when the desktop spans
+	// multiple displays: 0, 1, 2... in reading order (top-to-bottom,
+	// left-to-right) as enumerated from DRM; -1 (the default) keeps the
+	// backend's default behaviour. Only the Linux kmsgrab backend implements
+	// it: the chosen display's CRTC id is passed to kmsgrab via its crtc_id
+	// option, so the captured framebuffer is exactly the selected monitor's.
+	// Other backends ignore it (x11grab captures the X server's region,
+	// pipewire's monitor is chosen in the portal share dialog, ddagrab
+	// captures the primary display).
+	Display int
+
 	// MaxWidth caps the output width; 0 means capture at native resolution.
 	// (Currently only plumbed through the Linux backends; ddagrab ignores it.)
 	MaxWidth int

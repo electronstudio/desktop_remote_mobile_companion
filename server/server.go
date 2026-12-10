@@ -50,6 +50,7 @@ type CLI struct {
 	VideoSource    string `arg:"--video-source" default:"kmsgrab" help:"desktop video capture source: \"kmsgrab\" (DRM, default), \"x11grab\" (X server), \"pipewire\" (xdg-desktop-portal + PipeWire, Wayland-native; asks share permission every run), or \"none\" to disable video; ignored on Windows, where the source is always ddagrab"`
 	VideoEncoder   string `arg:"--video-encoder" default:"auto" help:"video H264 encoder (choices listed below)"`
 	VideoCard      string `arg:"--video-card" default:"" help:"DRM card to capture (e.g. /dev/dri/card1); empty auto-detects; ignored on Windows (ddagrab captures the primary display)"`
+	VideoDisplay   int    `arg:"--video-display" default:"-1" help:"monitor to capture with the kmsgrab source: 0, 1, 2... in reading order (top-to-bottom, left-to-right); -1 auto (first active display); other sources ignore it"`
 	VideoFps       int    `arg:"--video-fps" default:"30" help:"video capture frame rate"`
 	VideoQP        int    `arg:"--video-qp" default:"24" help:"encoder quality (h264_vaapi/nvenc QP, h264_amf CQP QP, or libx264 CRF; lower is higher quality; mapped to h264_mf's 0-100 quality property)"`
 	VideoWidth     int    `arg:"--video-width" default:"0" help:"cap video output width; 0 native"`
@@ -258,6 +259,7 @@ func New(cli CLI) (*Server, error) {
 		Source:    cli.VideoSource,
 		Encoder:   cli.VideoEncoder,
 		CardPath:  cli.VideoCard,
+		Display:   cli.VideoDisplay,
 		MaxWidth:  cli.VideoWidth,
 		FrameRate: cli.VideoFps,
 		QP:        cli.VideoQP,
@@ -451,6 +453,9 @@ func New(cli CLI) (*Server, error) {
 				log.Printf("  capture card: %s", cli.VideoCard)
 			} else {
 				log.Printf("  capture card: auto-detect")
+			}
+			if cli.VideoDisplay >= 0 {
+				log.Printf("  capture display: %d (0-based reading order; video disabled with an error if out of range)", cli.VideoDisplay)
 			}
 		}
 		log.Printf("  fps=%d qp=%d low-power=%t", cli.VideoFps, cli.VideoQP, cli.VideoIntelFast)

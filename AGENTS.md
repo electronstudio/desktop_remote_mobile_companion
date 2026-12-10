@@ -97,6 +97,7 @@ Command-line flags are handled by `github.com/alexflint/go-arg`.
 | `--video-source` | `kmsgrab` | Desktop video capture source: `kmsgrab` (DRM framebuffer), `x11grab` (X server), `pipewire` (xdg-desktop-portal + PipeWire; Wayland-native, no CAP_SYS_ADMIN, asks share permission every run), or `none` to disable video. On Windows the source is always `ddagrab` regardless of this flag. With `pipewire` the process drops any setcap-granted file capabilities at startup (see below) |
 | `--video-encoder` | `auto` | Video H264 encoder: `vaapi`, `nvenc`, `libx264`, or `auto` (Linux auto = nvenc on NVIDIA, else vaapi, else libx264; Windows auto = `mf`). On Windows `amf` and `mf` are also accepted. `libx264` is only used when manually specified or as a last-resort fallback |
 | `--video-card` | (auto) | DRM card to capture (e.g. `/dev/dri/card1`); empty auto-detects the first `/dev/dri/card*` (kmsgrab only) |
+| `--video-display` | `-1` | Monitor to capture with the kmsgrab source: `0`, `1`, `2`... in reading order (top-to-bottom, left-to-right, logged at startup); `-1` auto = kmsgrab's default behaviour (first active plane). An out-of-range index fails the video pipeline with the list of available displays (input keeps working). Other sources ignore it (see "Multi-monitor capture") |
 | `--video-fps` | `30` | Video capture frame rate |
 | `--video-qp` | `24` | Encoder quality (h264_vaapi/h264_nvenc QP, or libx264 CRF; lower is higher quality) |
 | `--low-power` | `0` | h264_vaapi low-power mode (0 or 1); ignored for other encoders |
@@ -192,6 +193,10 @@ sudo systemd-hwdb update 2>/dev/null || sudo udevadm hwdb --update
 ```
 
 This matches our virtual device (bus `0x0003` = `BUS_USB`, vendor `0x056a` = Wacom, product `0x0301` = One by Wacom medium — see "Graphics tablet mode") and sets `ABS_X`/`ABS_Y` resolution to 200 units/mm. On modern kernels (4.16+) this entry is redundant because `UI_ABS_SETUP` already sets the resolution at creation time.
+
+## Multi-monitor capture (kmsgrab)
+
+kmsgrab captures exactly **one DRM plane's framebuffer** — with no options it grabs the first plane that has an FB attached, which on a multi-monitor desktop means whichever display comes first in plane enumeration (the historical single-display behaviour). `--video-display N` selects a monitor natively: the server enumerates the card's connected connectors → encoders → active CRTCs (`video/display_linux.go`, pure libdrm mode queries), maps index N (sorted by CRTC position, top-to-bottom left-to-right) to a CRTC id, and passes it to kmsgrab via its `crtc_id` option, which makes kmsgrab pick the plane bound to that CRTC. The captured framebuffer is then exactly the selected monitor's, so the stream is at its native resolution and the tablet pen letterboxing (`CaptureWidth`/`CaptureHeight`) tracks it automatically. The enumeration is re-run per peer connection, so a monitor reconfiguration is picked up on the next connect; mid-connection changes are not. Connector names (e.g. `DP-1`) are formatted kernel-style from the connector type/id (libdrm exposes no name string). Mappings for the other sources are future work (`docs/TODO.md`): ddagrab's `output_idx`, x11grab's grab region, pipewire's portal dialog.
 
 ## WebRTC signaling flow
 

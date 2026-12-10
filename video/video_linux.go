@@ -33,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +50,11 @@ type kmsgrabStreamer struct {
 	cfg   Config
 	track *webrtc.TrackLocalStaticSample
 	enc   *encoder
+
+	// crtcID is the DRM CRTC id to capture (--video-display), or 0 for
+	// kmsgrab's default behaviour (first plane with an attached FB). See
+	// display_linux.go.
+	crtcID int64
 
 	stop chan struct{}
 	done chan struct{}
@@ -116,6 +122,16 @@ func newKmsgrabStreamer(cfg Config) (*kmsgrabStreamer, error) {
 		}
 		cfg.CardPath = card
 	}
+	// Resolve --video-display to a CRTC id before anything else so an out-of
+	// range index fails fast with the list of available displays.
+	var crtcID int64
+	if cfg.Display >= 0 {
+		var err error
+		crtcID, err = resolveDisplay(cfg.CardPath, cfg.Display)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	track, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264},
@@ -131,11 +147,12 @@ func newKmsgrabStreamer(cfg Config) (*kmsgrabStreamer, error) {
 	}
 
 	s := &kmsgrabStreamer{
-		cfg:   cfg,
-		track: track,
-		enc:   enc,
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
+		cfg:    cfg,
+		track:  track,
+		enc:    enc,
+		crtcID: crtcID,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 
 	log.Printf("video: opening kmsgrab capture pipeline on %s (%dfps, qp %d, low-power %t)", cfg.CardPath, cfg.FrameRate, cfg.QP, cfg.LowPower)
@@ -255,6 +272,13 @@ func (s *kmsgrabStreamer) initKmsgrab() error {
 	defer deviceDictionary.Free()
 	if err := deviceDictionary.Set("device", s.cfg.CardPath, astiav.NewDictionaryFlags()); err != nil {
 		return fmt.Errorf("video: set kmsgrab device option: %w", err)
+	}
+	// crtc_id makes kmsgrab capture the plane bound to that CRTC (one
+	// enabled CRTC per monitor) instead of the first active plane it finds.
+	if s.crtcID > 0 {
+		if err := deviceDictionary.Set("crtc_id", strconv.FormatInt(s.crtcID, 10), astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set kmsgrab crtc_id option: %w", err)
+		}
 	}
 
 	if err := s.inputFormatContext.OpenInput("-", inputFormat, deviceDictionary); err != nil {
