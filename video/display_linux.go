@@ -164,6 +164,29 @@ func connectorName(connectorType, connectorTypeID uint32) string {
 	return fmt.Sprintf("%s-%d", base, connectorTypeID+1)
 }
 
+// DisplayInfo is the caller-facing view of one enumerated display (see
+// Displays); Index matches the --video-display numbering.
+type DisplayInfo struct {
+	Index      int
+	Name       string
+	X, Y, W, H int
+}
+
+// Displays enumerates the active displays on the given DRM card in the
+// reading order used by --video-display. Used by the GUI to populate its
+// display picker.
+func Displays(cardPath string) ([]DisplayInfo, error) {
+	crtcs, err := enumerateCrtcs(cardPath)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DisplayInfo, len(crtcs))
+	for i, c := range crtcs {
+		out[i] = DisplayInfo{Index: i, Name: c.Name, X: c.X, Y: c.Y, W: c.W, H: c.H}
+	}
+	return out, nil
+}
+
 // resolveDisplay maps a --video-display index to the DRM CRTC scanning out
 // that monitor, logging the mapping. It returns the crtc_id to pass to
 // kmsgrab's crtc_id option.

@@ -226,6 +226,65 @@ func main() {
 	}
 	videoEncoderSelect.SetSelected(cli.VideoEncoder)
 
+	// Display selector ("Display num"): enumerates the active displays on
+	// the selected DRM card ("auto" plus one row per display, in the reading
+	// order of --video-display). "auto" is stored as -1 in cli.VideoDisplay,
+	// exactly like the CLI default. Re-populated when the card selection
+	// changes; if enumeration fails (e.g. unreadable card) the dropdown
+	// shows only "auto" plus the saved number verbatim, and the server
+	// validates the index when the capture pipeline is built. On Windows
+	// ddagrab always captures the primary display, so the widget is
+	// disabled there.
+	const videoDisplayAuto = "auto"
+	displayCardPath := func() string {
+		if cli.VideoCard != "" {
+			return cli.VideoCard
+		}
+		for _, name := range driDevices() {
+			if name != "" {
+				return "/dev/dri/" + name
+			}
+		}
+		return ""
+	}
+	videoDisplaySelect := widget.NewSelect([]string{videoDisplayAuto}, func(s string) {
+		if s == videoDisplayAuto {
+			cli.VideoDisplay = -1
+		} else if idx, err := strconv.Atoi(strings.SplitN(s, ":", 2)[0]); err == nil {
+			cli.VideoDisplay = idx
+		}
+	})
+	refreshDisplayOptions := func() {
+		opts := []string{videoDisplayAuto}
+		if path := displayCardPath(); path != "" {
+			if disps, err := video.Displays(path); err == nil {
+				for _, d := range disps {
+					opts = append(opts, fmt.Sprintf("%d: %s %dx%d", d.Index, d.Name, d.W, d.H))
+				}
+			}
+		}
+		videoDisplaySelect.Options = opts
+		videoDisplaySelect.Refresh()
+		// Re-select the row matching cli.VideoDisplay, which at startup holds
+		// the value loaded from the config file (LoadConfig runs before the
+		// widgets are built) and later the user's current choice — so the
+		// saved display survives a GUI restart and is preserved across card
+		// changes (the index is per-card, exactly like the CLI flag). When
+		// the saved index has no matching row (enumeration failed, or it is
+		// out of range), keep it verbatim as the closed dropdown's text so it
+		// is neither lost nor silently rewritten; picking any row (or auto)
+		// replaces it.
+		if cli.VideoDisplay >= 0 && cli.VideoDisplay+1 < len(opts) {
+			videoDisplaySelect.SetSelected(opts[cli.VideoDisplay+1])
+		} else if cli.VideoDisplay >= 0 {
+			videoDisplaySelect.Selected = strconv.Itoa(cli.VideoDisplay)
+			videoDisplaySelect.Refresh()
+		} else {
+			videoDisplaySelect.SetSelected(videoDisplayAuto)
+		}
+	}
+	refreshDisplayOptions()
+
 	// Video card selector: every device node in /dev/dri, enumerated once at
 	// startup. The first option is auto-detect, stored as "" in cli.VideoCard
 	// (an empty string would render as a blank dropdown row, so it is
@@ -245,11 +304,15 @@ func main() {
 		} else {
 			cli.VideoCard = "/dev/dri/" + s
 		}
+		// The display list depends on the card.
+		refreshDisplayOptions()
 	})
 	videoCardSelect.SetSelected(videoCardAuto)
-	// ddagrab always captures the primary display and has no card to select.
+	// ddagrab always captures the primary display and has no card or
+	// display to select.
 	if runtime.GOOS == "windows" {
 		videoCardSelect.Disable()
+		videoDisplaySelect.Disable()
 	}
 
 	// Video FPS entry: like the port entry, invalid or non-positive input is
@@ -296,6 +359,7 @@ func main() {
 		widget.NewFormItem("Video source", videoSourceSelect),
 		widget.NewFormItem("Video encoder", videoEncoderSelect),
 		widget.NewFormItem("Video card", videoCardSelect),
+		widget.NewFormItem("Display num", videoDisplaySelect),
 		widget.NewFormItem("Video FPS", videoFpsEntry),
 		videoQpItem,
 	)
@@ -329,6 +393,7 @@ func main() {
 		if runtime.GOOS != "windows" {
 			set(videoSourceSelect)
 			set(videoCardSelect)
+			set(videoDisplaySelect)
 			set(intelFastCheck)
 			set(dontGrabCheck)
 		}
