@@ -19,6 +19,7 @@ import (
 	"github.com/electronstudio/desktop_remote_mobile_companion/input"
 	"github.com/electronstudio/desktop_remote_mobile_companion/video"
 	"github.com/gorilla/websocket"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -235,15 +236,43 @@ func (s *Session) maybeAddVideoTrack(offerSDP string) video.Streamer {
 		return nil
 	}
 
-	if _, err := s.pc.AddTrack(vs.Track()); err != nil {
+	sender, err := s.pc.AddTrack(vs.Track())
+	if err != nil {
 		log.Printf("add video track failed for %s: %v", s.remote, err)
 		vs.Stop()
 		return nil
 	}
 
 	s.videoStreamer = vs
+	go s.readVideoRTCP(sender, vs)
 	log.Printf("video track added for %s", s.remote)
 	return vs
+}
+
+// readVideoRTCP drains RTCP for the outgoing video track until the peer
+// connection closes the sender. Reading is required for Pion's NACK responder
+// interceptor to see and answer retransmission requests. PLI/FIR additionally
+// needs application action: ask the encoder for a fresh IDR so a receiver that
+// lost its reference picture can recover immediately instead of waiting for
+// the periodic GOP boundary.
+func (s *Session) readVideoRTCP(sender *webrtc.RTPSender, vs video.Streamer) {
+	for {
+		packets, _, err := sender.ReadRTCP()
+		if err != nil {
+			return
+		}
+		s.handleVideoRTCP(packets, vs)
+	}
+}
+
+func (s *Session) handleVideoRTCP(packets []rtcp.Packet, vs video.Streamer) {
+	for _, packet := range packets {
+		switch packet.(type) {
+		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+			log.Printf("video: received %T from %s; requesting keyframe", packet, s.remote)
+			vs.RequestKeyFrame()
+		}
+	}
 }
 
 // onDataChannel wires the client's "touch" data channel: each message is

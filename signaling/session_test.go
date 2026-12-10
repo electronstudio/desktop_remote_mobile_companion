@@ -12,6 +12,7 @@ import (
 	"github.com/electronstudio/desktop_remote_mobile_companion/input"
 	"github.com/electronstudio/desktop_remote_mobile_companion/video"
 	"github.com/gorilla/websocket"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -19,9 +20,10 @@ import (
 // policy in maybeAddVideoTrack without a real capture pipeline. It mirrors
 // video/video_contract_test.go's fakeStreamer.
 type fakeStreamer struct {
-	track  *webrtc.TrackLocalStaticSample
-	starts int
-	stops  int
+	track            *webrtc.TrackLocalStaticSample
+	starts           int
+	stops            int
+	keyframeRequests int
 }
 
 func newFakeStreamer() *fakeStreamer {
@@ -35,6 +37,7 @@ func newFakeStreamer() *fakeStreamer {
 func (f *fakeStreamer) Start()                                { f.starts++ }
 func (f *fakeStreamer) Stop()                                 { f.stops++ }
 func (f *fakeStreamer) Track() *webrtc.TrackLocalStaticSample { return f.track }
+func (f *fakeStreamer) RequestKeyFrame()                      { f.keyframeRequests++ }
 
 // fakeProc is an input.EventProcessor that records the events it receives. It
 // does NOT implement input.Activator, modeling the trackpad.
@@ -245,6 +248,22 @@ func TestMaybeAddVideoTrack(t *testing.T) {
 	}
 	if fake.stops != 0 {
 		t.Errorf("success: Stop must not be called, got %d", fake.stops)
+	}
+}
+
+func TestHandleVideoRTCPRequestsKeyframes(t *testing.T) {
+	s := &Session{remote: "test"}
+	fake := newFakeStreamer()
+
+	s.handleVideoRTCP([]rtcp.Packet{
+		&rtcp.ReceiverReport{},
+		&rtcp.TransportLayerNack{MediaSSRC: 1},
+		&rtcp.PictureLossIndication{MediaSSRC: 1},
+		&rtcp.FullIntraRequest{MediaSSRC: 1},
+	}, fake)
+
+	if got, want := fake.keyframeRequests, 2; got != want {
+		t.Fatalf("keyframe requests = %d, want %d (PLI and FIR only)", got, want)
 	}
 }
 

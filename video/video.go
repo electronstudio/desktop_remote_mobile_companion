@@ -96,6 +96,10 @@ type Streamer interface {
 	// Track returns the H264 WebRTC track the encoded samples are written to.
 	// It is non-nil for the lifetime of a successfully-constructed Streamer.
 	Track() *webrtc.TrackLocalStaticSample
+	// RequestKeyFrame asks the encoder to emit an IDR with its parameter sets
+	// as soon as another frame is encoded. It must be nonblocking and safe to
+	// call from the WebRTC RTCP reader; repeated requests may be coalesced.
+	RequestKeyFrame()
 }
 
 // New builds the capture + encode pipeline for the current platform and

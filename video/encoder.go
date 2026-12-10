@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync/atomic"
 
 	"github.com/asticode/go-astiav"
 )
@@ -197,6 +198,12 @@ type encoder struct {
 
 	encodeCodecContext *astiav.CodecContext
 	encodePacket       *astiav.Packet
+
+	// forceKeyFrame is set by the RTCP reader when Safari/Chrome sends PLI or
+	// FIR. The capture goroutine consumes it immediately before SendFrame, so
+	// callers never touch FFmpeg concurrently. An atomic flag also coalesces
+	// repeated requests while no new frame is available.
+	forceKeyFrame atomic.Bool
 }
 
 // newEncoder resolves the encoder family, creates any hardware device context
@@ -233,15 +240,15 @@ func newEncoder(cfg Config, kind sourceKind) (*encoder, error) {
 		hdc, err := astiav.CreateHardwareDeviceContext(hwType, device, nil, 0)
 		if err != nil {
 			e.free()
-			return nil, fmt.Errorf("video: create %s hardware device context: %w", enc, err)
+			return nil, fmt.Errorf("video: create %s hardware device context: %w", enc.label, err)
 		}
 		e.hwDeviceContext = hdc
-		log.Printf("video: created %s hardware device context (device %q)", enc, device)
+		log.Printf("video: created %s hardware device context (device %q)", enc.label, device)
 	}
 
-	log.Printf("video: encoder selected: %s (source=%s)", enc, kind)
+	log.Printf("video: encoder selected: %s (source=%s)", enc.label, kind)
 	if cfg.LowPower && enc != encVaapi {
-		log.Printf("video: low-power is a vaapi-only option; ignored for %s", enc)
+		log.Printf("video: low-power is a vaapi-only option; ignored for %s", enc.label)
 	}
 	return e, nil
 }
@@ -459,6 +466,24 @@ func (e *encoder) filterGraphDesc(srcWidth int) string {
 	}
 
 	return ""
+}
+
+// requestKeyFrame asks the capture goroutine to encode the next frame as an
+// IDR. It is nonblocking and safe to call before Start, during capture, or
+// while Stop is tearing down the stream.
+func (e *encoder) requestKeyFrame() {
+	e.forceKeyFrame.Store(true)
+}
+
+// prepareFrame applies any pending keyframe request. Always reset PictureType
+// when no request is pending: filteredFrame is reused, and leaving I set would
+// otherwise risk turning every subsequent frame into a keyframe.
+func (e *encoder) prepareFrame(f *astiav.Frame) {
+	if e.forceKeyFrame.Swap(false) {
+		f.SetPictureType(astiav.PictureTypeI)
+	} else {
+		f.SetPictureType(astiav.PictureTypeNone)
+	}
 }
 
 // initEncoder opens the H264 encoder the first time a filtered frame is

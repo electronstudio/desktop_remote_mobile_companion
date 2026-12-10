@@ -147,6 +147,9 @@ func (s *x11grabStreamer) Start() {
 // Track returns the H264 WebRTC track the encoded samples are written to.
 func (s *x11grabStreamer) Track() *webrtc.TrackLocalStaticSample { return s.track }
 
+// RequestKeyFrame schedules an IDR on the capture goroutine's next frame.
+func (s *x11grabStreamer) RequestKeyFrame() { s.enc.requestKeyFrame() }
+
 // Stop signals the capture goroutine to stop and frees all resources. It is
 // safe to call multiple times, and safe to call before Start: a pipeline
 // that was never started has no goroutine to wait for.
@@ -342,6 +345,7 @@ func (s *x11grabStreamer) captureLoop() {
 
 				s.pts++
 				s.enc.filteredFrame.SetPts(s.pts)
+				s.enc.prepareFrame(s.enc.filteredFrame)
 
 				if err := s.enc.encodeCodecContext.SendFrame(s.enc.filteredFrame); err != nil {
 					log.Printf("video: send frame to encoder: %v", err)

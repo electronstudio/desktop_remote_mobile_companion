@@ -4,11 +4,11 @@
 
 Connect your mobile device wirelessly to your PC and use it as:
 
-| Feature               | Linux Wayland  | Linux X11 | Windows | Macos |
-|-----------------------|----------------|-----------|---------|-------|
-| Trackpad              | ✅             | ✅        | ❌      | ❌    |
-| Graphics tablet       | ✅             | ✅        | ✅      | ❌    |
-| Display mirror        | ✅ (Intel/AMD) | ✅        | ✅      | ❌    |
+| Feature               | Linux Wayland | Linux X11 | Windows | Macos |
+|-----------------------|---------------|-----------|---------|-------|
+| Trackpad              | ✅            | ✅       | ❌      | ❌    |
+| Graphics tablet       | ✅            | ✅       | ✅     | ❌    |
+| Display mirror        | ✅            | ✅       | ✅     | ❌    |
 | ~~Camera~~            | ❌             | ❌        | ❌      | ❌    |
 | ~~Microphone~~        | ❌             | ❌        | ❌      | ❌    |
 | ~~Keyboard~~          | ❌             | ❌        | ❌      | ❌    |
@@ -33,8 +33,8 @@ Inara uses WebRTC connections. The underlying protocol is UDP rather than TCP wh
 have lower latency.
 
 Inara mirrors the display using ffmpeg's kmsgrab, which _may_ (or may not) work better on Wayland (although doesn't
-work at all on Nvidia systems).  On Wayland there's also a `--video-source pipewire` option that captures through
-xdg-desktop-portal + PipeWire (the desktop asks for screen-share permission each run) and also works on Nvidia.
+work at all on Nvidia systems).  (There are also options for x11grab and pipewire which do work on Nvidia and are similar
+to Weylus.)
 
 Inara uses hardware accelerated VAAPI/CUDA encoding by default.  (Weylus says it has this, but it doesn't appear to be
 finished.)
@@ -195,7 +195,7 @@ for getting this:
 
    `sudo /sbin/setcap cap_sys_admin,cap_dac_override,cap_setpcap=p /path/to/inara`
 
-To capture video, Inara requires `sys_admin` permission.  Options for this:
+To capture video via KMS, Inara requires `sys_admin` permission.  Options for this:
 1. Disable video with `inara --video-source none`
 2. Run with `sudo`.
 3. Grant a more limited set of permissions to the program permanently:
@@ -204,3 +204,5 @@ To capture video, Inara requires `sys_admin` permission.  Options for this:
 
 If you installed the Debian or Arch package, setcap will be done automatically.  If you downloaded the binary
 tarball, run `inara_gui` and press 'fix permissions' to run setcap.
+
+If you are capturing video via pipewire then Inara doesn't need this permission and will drop it automatically.
