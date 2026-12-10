@@ -25,10 +25,12 @@
 // vendor detection is needed. Auto preferring nvenc/amf over mf is a
 // possible future improvement.
 //
-// Capture scope: the primary display (ddagrab output_idx=0) only; multi
-// monitor and display selection are not possible/future improvements. The
-// desktop mouse cursor is drawn into the captured frames (ddagrab's
-// draw_mouse default).
+// Capture scope: one display, chosen by --video-display, which is passed
+// straight through to ddagrab's output_idx option (0-based DXGI output
+// index; 0 = the primary display, ddagrab's default). The index is not
+// enumerated or validated here — an out-of-range output_idx makes ddagrab
+// itself fail, which degrades to no video as usual. The desktop mouse
+// cursor is drawn into the captured frames (ddagrab's draw_mouse default).
 //
 // If New returns an error (e.g. no D3D11 device, or the chosen encoder is
 // unavailable in this ffmpeg build), the caller continues without a video
@@ -128,7 +130,7 @@ func newDdagrabStreamer(cfg Config) (*ddagrabStreamer, error) {
 		done:  make(chan struct{}),
 	}
 
-	log.Printf("video: opening ddagrab capture pipeline (%dfps, qp %d)", cfg.FrameRate, cfg.QP)
+	log.Printf("video: opening ddagrab capture pipeline (display %d, %dfps, qp %d)", cfg.Display, cfg.FrameRate, cfg.QP)
 
 	// Register FFmpeg devices (lavfi is an input device) and open the
 	// capture source up front so New fails fast if D3D11 desktop
@@ -197,8 +199,9 @@ func (s *ddagrabStreamer) Stop() {
 }
 
 // initDdagrab opens the ddagrab filter through the lavfi input format and
-// prepares the wrapped_avframe decoder. ddagrab captures the primary display
-// (its default output_idx=0), draws the hardware mouse cursor into the
+// prepares the wrapped_avframe decoder. ddagrab captures the display chosen
+// by cfg.Display (--video-display, passed as output_idx; default output_idx=0
+// = the primary display), draws the hardware mouse cursor into the
 // frames (draw_mouse default), and paces production at cfg.FrameRate.
 func (s *ddagrabStreamer) initDdagrab() error {
 	s.inputFormatContext = astiav.AllocFormatContext()
@@ -212,6 +215,12 @@ func (s *ddagrabStreamer) initDdagrab() error {
 	}
 
 	graph := fmt.Sprintf("ddagrab=framerate=%d", s.cfg.FrameRate)
+	// --video-display maps directly to ddagrab's output_idx (0-based DXGI
+	// output index). No enumeration: an out-of-range index fails in
+	// OpenInput below and the caller degrades to no video.
+	if s.cfg.Display >= 0 {
+		graph += fmt.Sprintf(":output_idx=%d", s.cfg.Display)
+	}
 
 	if err := s.inputFormatContext.OpenInput(graph, inputFormat, nil); err != nil {
 		return fmt.Errorf("video: open lavfi %q: %w", graph, err)

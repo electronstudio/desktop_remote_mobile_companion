@@ -6,7 +6,7 @@ investigate use of trackpad - clicks, locks - on xfce
 
 check what happens when certificate expires
 
---video-display for the other capture sources: Windows ddagrab already has an output_idx input option (today the flag is kmsgrab-only); x11grab could map a display index to an XRandR grab region; pipewire monitor choice belongs to the portal share dialog. Also consider connector-name selection (e.g. --video-display DP-1) in addition to indices.
+--video-display for the remaining capture sources: x11grab could map a display index to an XRandR grab region; pipewire monitor choice belongs to the portal share dialog. Windows ddagrab is done (pass-through to output_idx, no enumeration). Also consider connector-name selection (e.g. --video-display DP-1) in addition to indices.
 
 
 ## Implementor notes

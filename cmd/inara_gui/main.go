@@ -226,15 +226,16 @@ func main() {
 	}
 	videoEncoderSelect.SetSelected(cli.VideoEncoder)
 
-	// Display selector ("Display num"): enumerates the active displays on
-	// the selected DRM card ("auto" plus one row per display, in the reading
-	// order of --video-display). "auto" is stored as -1 in cli.VideoDisplay,
-	// exactly like the CLI default. Re-populated when the card selection
-	// changes; if enumeration fails (e.g. unreadable card) the dropdown
-	// shows only "auto" plus the saved number verbatim, and the server
-	// validates the index when the capture pipeline is built. On Windows
-	// ddagrab always captures the primary display, so the widget is
-	// disabled there.
+	// Display selector ("Display num"): "auto" is stored as -1 in
+	// cli.VideoDisplay, exactly like the CLI default. On Linux it enumerates
+	// the active displays on the selected DRM card (one row per display, in
+	// the reading order of --video-display), re-populating when the card
+	// selection changes; if enumeration fails (e.g. unreadable card) the
+	// dropdown shows only "auto" plus the saved number verbatim, and the
+	// server validates the index when the capture pipeline is built. On
+	// Windows ddagrab's output_idx is passed through directly (no DXGI
+	// enumeration), so a fixed list 0..4 is offered instead (0 = primary
+	// display).
 	const videoDisplayAuto = "auto"
 	displayCardPath := func() string {
 		if cli.VideoCard != "" {
@@ -255,14 +256,21 @@ func main() {
 		}
 	})
 	refreshDisplayOptions := func() {
-		opts := []string{videoDisplayAuto}
-		if path := displayCardPath(); path != "" {
+		var rows []string
+		if runtime.GOOS == "windows" {
+			// No DXGI enumeration: the number goes straight to ddagrab's
+			// output_idx, so offer a fixed 0..4 list (0 = primary display).
+			for i := 0; i <= 4; i++ {
+				rows = append(rows, strconv.Itoa(i))
+			}
+		} else if path := displayCardPath(); path != "" {
 			if disps, err := video.Displays(path); err == nil {
 				for _, d := range disps {
-					opts = append(opts, fmt.Sprintf("%d: %s %dx%d", d.Index, d.Name, d.W, d.H))
+					rows = append(rows, fmt.Sprintf("%d: %s %dx%d", d.Index, d.Name, d.W, d.H))
 				}
 			}
 		}
+		opts := append([]string{videoDisplayAuto}, rows...)
 		videoDisplaySelect.Options = opts
 		videoDisplaySelect.Refresh()
 		// Re-select the row matching cli.VideoDisplay, which at startup holds
@@ -308,11 +316,10 @@ func main() {
 		refreshDisplayOptions()
 	})
 	videoCardSelect.SetSelected(videoCardAuto)
-	// ddagrab always captures the primary display and has no card or
-	// display to select.
+	// ddagrab has no DRM card to select (it picks its own D3D11 device), but
+	// the display (output_idx) is still user-selectable.
 	if runtime.GOOS == "windows" {
 		videoCardSelect.Disable()
-		videoDisplaySelect.Disable()
 	}
 
 	// Video FPS entry: like the port entry, invalid or non-positive input is
@@ -390,10 +397,10 @@ func main() {
 		set(videoEncoderSelect)
 		set(videoFpsEntry)
 		set(videoQpEntry)
+		set(videoDisplaySelect)
 		if runtime.GOOS != "windows" {
 			set(videoSourceSelect)
 			set(videoCardSelect)
-			set(videoDisplaySelect)
 			set(intelFastCheck)
 			set(dontGrabCheck)
 		}
