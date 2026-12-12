@@ -1,16 +1,16 @@
 // C bridge to libpipewire for the "pipewire" video source. See
 // pipewire_linux.h for the API contract. The structure follows the PipeWire
 // video capture examples (and the wlrobs plugin): a pw_thread_loop runs the
-// PipeWire protocol on its own thread; stream event callbacks (which run on
-// that thread) stash dequeued buffers into a single-slot latest-frame queue;
-// the consumer copies and releases them, unblocking the compositor. Frame pixel data is
-// copied exactly once per frame (in inara_pw_copy_frame, on the consumer's
-// thread, e.g. straight into an AVFrame) instead of once on the PipeWire
-// thread and again on the consumer's.
+// PipeWire protocol on its own thread. Each process callback makes the one
+// required pixel copy into an AVBufferPool entry and immediately returns the
+// producer buffer before queuing the owned frame. The consumer attaches the
+// pooled reference to an AVFrame; no PipeWire mapping is retained across a
+// buffer-removal or format-renegotiation event.
 
 #include "pipewire_linux.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,14 +18,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <libavutil/buffer.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
 
 struct inara_pw_raw_frame {
-	struct pw_buffer *buf; // the dequeued PipeWire buffer, to give back
-	const uint8_t *src;	   // pixel base (datas[0].data + chunk->offset)
-	int32_t stride;		   // source row stride in bytes (chunk->stride)
+	AVBufferRef *pixels; // owned copy; independent of PipeWire buffer lifetime
+	int32_t stride;
 	uint32_t width, height;
 	enum inara_pw_format format;
 };
@@ -51,10 +51,17 @@ struct inara_pw {
 	enum inara_pw_format fmt;
 	bool have_format;
 
+	// Pixel backing-store pool. AVBufferRef counting allows the consumer and
+	// filter graph to retain entries independently of this handle.
+	AVBufferPool *pool;
+	uint32_t pool_width, pool_height;
+	int pool_bpp;
+	int pool_linesize;
+
 	// Latest-frame queue: the process event pushes, inara_pw_read_raw pops.
-	// When the slot is occupied, the older pending frame is dropped (its
-	// buffer is returned to the stream immediately): a slow consumer gets
-	// the newest pixels without stalling the compositor or building latency.
+	// When the slot is occupied, the older pending frame's owned reference is
+	// dropped: a slow consumer gets the newest pixels without accumulating
+	// latency. Producer buffers were already returned in on_process.
 	pthread_mutex_t qmutex;
 	pthread_cond_t qcond;
 	inara_pw_raw_frame *queue[INARA_PW_QUEUE_CAPACITY];
@@ -66,10 +73,9 @@ struct inara_pw {
 static void queue_push_locked(inara_pw *pw, inara_pw_raw_frame *f)
 {
 	if (pw->qcount == (int)(sizeof(pw->queue) / sizeof(pw->queue[0]))) {
-		// Full: drop the oldest frame, giving its buffer straight back.
+		// Full: drop the older pending frame's owned pixel reference.
 		inara_pw_raw_frame *old = pw->queue[pw->qhead];
-		pw_stream_queue_buffer(pw->stream, old->buf);
-		free(old);
+		inara_pw_raw_frame_release(pw, old);
 		pw->qhead = (pw->qhead + 1) % INARA_PW_QUEUE_CAPACITY;
 		pw->qcount--;
 	}
@@ -95,6 +101,43 @@ static enum inara_pw_format map_spa_format(enum spa_video_format f)
 static int format_bytes_per_pixel(enum inara_pw_format f)
 {
 	return (f == INARA_PW_FORMAT_RGB || f == INARA_PW_FORMAT_BGR) ? 3 : 4;
+}
+
+static int input_pool_linesize(uint32_t width, int bpp, int min_stride)
+{
+	const int align = 32;
+	if (width == 0 || bpp <= 0 || width > (uint32_t)(INT_MAX - (align - 1)) / (uint32_t)bpp)
+		return 0;
+	int linesize = ((int)width * bpp + align - 1) & ~(align - 1);
+	if (min_stride > linesize)
+		linesize = min_stride;
+	return linesize;
+}
+
+// ensure_input_pool grows/replaces the pool when frame geometry or the
+// producer's stride requires it. av_buffer_pool_uninit is safe with entries
+// still held by queued frames or the filter graph.
+static int ensure_input_pool(inara_pw *pw, uint32_t width, uint32_t height,
+			     int bpp, int min_stride)
+{
+	const int linesize = input_pool_linesize(width, bpp, min_stride);
+	if (linesize <= 0 || height == 0 || (size_t)height > SIZE_MAX / (size_t)linesize)
+		return -1;
+	if (pw->pool != NULL && pw->pool_width == width &&
+	    pw->pool_height == height && pw->pool_bpp == bpp &&
+	    pw->pool_linesize >= min_stride)
+		return 0;
+
+	if (pw->pool != NULL)
+		av_buffer_pool_uninit(&pw->pool);
+	pw->pool = av_buffer_pool_init((size_t)linesize * (size_t)height, NULL);
+	if (pw->pool == NULL)
+		return -1;
+	pw->pool_width = width;
+	pw->pool_height = height;
+	pw->pool_bpp = bpp;
+	pw->pool_linesize = linesize;
+	return 0;
 }
 
 int inara_pw_frame_layout(uint32_t width, uint32_t height,
@@ -231,23 +274,41 @@ static void on_process(void *userdata)
 		return;
 	}
 
+	const int bpp = format_bytes_per_pixel(fmt);
+	if (ensure_input_pool(pw, width, height, bpp, chunk->stride) < 0) {
+		pw_stream_queue_buffer(pw->stream, b);
+		return;
+	}
+
 	inara_pw_raw_frame *f = calloc(1, sizeof(*f));
 	if (f == NULL) {
 		pw_stream_queue_buffer(pw->stream, b);
 		return;
 	}
-	f->buf = b;
-	f->src = (const uint8_t *)d0->data + offset;
-	f->stride = chunk->stride;
+	f->pixels = av_buffer_pool_get(pw->pool);
+	if (f->pixels == NULL) {
+		free(f);
+		pw_stream_queue_buffer(pw->stream, b);
+		return;
+	}
+	f->stride = pw->pool_linesize;
 	f->width = width;
 	f->height = height;
 	f->format = fmt;
 
+	// The only pixel copy happens while this dequeued buffer is guaranteed
+	// alive. Return it before publishing the owned frame so remove_buffer or
+	// renegotiation can never leave a delayed consumer reading an old mapping.
+	const uint8_t *src = (const uint8_t *)d0->data + offset;
+	const size_t row = (size_t)width * (size_t)bpp;
+	for (uint32_t y = 0; y < height; y++)
+		memcpy(f->pixels->data + (size_t)y * (size_t)f->stride,
+		       src + (size_t)y * (size_t)chunk->stride, row);
+	pw_stream_queue_buffer(pw->stream, b);
+
 	pthread_mutex_lock(&pw->qmutex);
 	queue_push_locked(pw, f);
 	pthread_mutex_unlock(&pw->qmutex);
-	// The PipeWire buffer is NOT re-queued here: it now belongs to the
-	// consumer until inara_pw_raw_frame_release.
 }
 
 static const struct pw_stream_events stream_events = {
@@ -496,35 +557,21 @@ int inara_pw_read_raw(inara_pw *pw, inara_pw_raw_frame **out, char **errmsg)
 	}
 }
 
-int inara_pw_copy_frame(const inara_pw_raw_frame *f, uint8_t *dst,
-			int32_t dst_linesize)
+void *inara_pw_raw_frame_buffer_ref(const inara_pw_raw_frame *f)
 {
-	if (f == NULL || f->src == NULL || dst == NULL)
-		return -1;
-	const size_t row = (size_t)f->width *
-			   (size_t)format_bytes_per_pixel(f->format);
-	if (dst_linesize < (int32_t)row)
-		return -1;
-	for (uint32_t y = 0; y < f->height; y++)
-		memcpy(dst + (size_t)y * (size_t)dst_linesize,
-		       f->src + (size_t)y * (size_t)f->stride, row);
-	return 0;
+	if (f == NULL || f->pixels == NULL)
+		return NULL;
+	return av_buffer_ref(f->pixels);
 }
 
 void inara_pw_raw_frame_release(inara_pw *pw, inara_pw_raw_frame *f)
 {
+	(void)pw;
 	if (f == NULL)
 		return;
-	// Give the buffer back to the stream. After inara_pw_destroy the
-	// stream is NULL; per the two-phase teardown contract this function is
-	// always called before destroy, so the stream is live here. The lock
-	// is still taken defensively.
-	if (pw->stream != NULL && pw->loop != NULL) {
-		pw_thread_loop_lock(pw->loop);
-		if (!pw->stopping)
-			pw_stream_queue_buffer(pw->stream, f->buf);
-		pw_thread_loop_unlock(pw->loop);
-	}
+	// The producer buffer was returned in on_process. Only our owned pool
+	// reference remains; AVFrame/filter references are independent.
+	av_buffer_unref(&f->pixels);
 	free(f);
 }
 
@@ -563,15 +610,16 @@ void inara_pw_destroy(inara_pw *pw)
 	if (pw->loop != NULL)
 		pw_thread_loop_destroy(pw->loop);
 
-	// Drain queued frames. Their PipeWire buffers died with the stream,
-	// so (unlike inara_pw_raw_frame_release) they are just freed.
+	// Drain owned queued pixel references.
 	pthread_mutex_lock(&pw->qmutex);
 	while (pw->qcount > 0) {
-		free(pw->queue[pw->qhead]);
+		inara_pw_raw_frame_release(pw, pw->queue[pw->qhead]);
 		pw->qhead = (pw->qhead + 1) % INARA_PW_QUEUE_CAPACITY;
 		pw->qcount--;
 	}
 	pthread_mutex_unlock(&pw->qmutex);
+	if (pw->pool != NULL)
+		av_buffer_pool_uninit(&pw->pool);
 
 	free(pw->error);
 	pthread_cond_destroy(&pw->qcond);

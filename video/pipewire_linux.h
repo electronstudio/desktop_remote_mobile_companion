@@ -4,13 +4,13 @@
 // and the C side never calls back into Go, so no Go function pointers cross
 // the boundary.
 //
-// Frames are NOT copied on the PipeWire thread-loop thread. The process
-// event stashes the dequeued PipeWire buffer into a single-slot
-// latest-frame queue of inara_pw_raw_frame handles; the consumer copies the frame
-// exactly once — directly into its own destination buffer — with
-// inara_pw_copy_frame, and returns the PipeWire buffer to the stream with
-// inara_pw_raw_frame_release. The bridge stays FFmpeg-free: consumers pass
-// plain pointers (the Go side gets them from an AVFrame).
+// The process event makes the single pixel copy while the producer buffer is
+// guaranteed alive, returns that buffer immediately, and queues an owned
+// AVBufferRef in a single-slot latest-frame queue of inara_pw_raw_frame
+// handles. The consumer takes another reference for its AVFrame and releases
+// the queued handle with inara_pw_raw_frame_release. Pool entries are reused
+// only after their final consumer/filter reference is released. The public
+// bridge API stays independent of FFmpeg types.
 //
 // Teardown is two-phase: inara_pw_request_stop stops frame production and
 // unblocks a pending inara_pw_read_raw; once every outstanding raw frame has
@@ -29,9 +29,9 @@ extern "C" {
 // Opaque capture handle.
 typedef struct inara_pw inara_pw;
 
-// Opaque handle for one dequeued PipeWire buffer. Returned by
-// inara_pw_read_raw, consumed by inara_pw_copy_frame, and given back with
-// inara_pw_raw_frame_release (which re-queues the buffer to the stream).
+// Opaque handle for one owned frame. Returned by inara_pw_read_raw;
+// inara_pw_raw_frame_buffer_ref acquires an independent pixel reference and
+// the handle is freed with inara_pw_raw_frame_release.
 typedef struct inara_pw_raw_frame inara_pw_raw_frame;
 
 // inara_pw_format is the bridge's own pixel-format enum (so the Go side never
@@ -99,22 +99,22 @@ void inara_pw_raw_frame_info(const inara_pw_raw_frame *f, uint32_t *width,
 // malloc'd message the caller must free()).
 int inara_pw_read_raw(inara_pw *pw, inara_pw_raw_frame **out, char **errmsg);
 
-// inara_pw_copy_frame copies the frame rows into dst, honouring
-// dst_linesize (bytes per destination row, >= width * bytes_per_pixel).
-// Returns 0 on success, -1 if the frame is invalid.
-int inara_pw_copy_frame(const inara_pw_raw_frame *f, uint8_t *dst,
-			int32_t dst_linesize);
+// inara_pw_raw_frame_buffer_ref returns a new owned AVBufferRef for the
+// frame's copied pixels, or NULL on failure. The returned pointer is an
+// AVBufferRef but is kept opaque here to avoid exposing FFmpeg types; the Go
+// side attaches it to an AVFrame and releases it with av_buffer_unref.
+void *inara_pw_raw_frame_buffer_ref(const inara_pw_raw_frame *f);
 
-// inara_pw_raw_frame_release returns the frame's PipeWire buffer to the
-// stream and frees the handle. Frames returned by inara_pw_read_raw are
-// reference-counted against the stream: every one must be released exactly
-// once, before inara_pw_destroy.
+// inara_pw_raw_frame_release drops the handle's owned pixel reference and
+// frees it. The producer buffer was already returned in the process event.
+// Every handle returned by inara_pw_read_raw must be released exactly once,
+// before inara_pw_destroy.
 void inara_pw_raw_frame_release(inara_pw *pw, inara_pw_raw_frame *f);
 
 // inara_pw_request_stop stops frame production (incoming buffers are
 // immediately given back) and unblocks any pending inara_pw_read_raw with
 // return value 1. After this call the consumer should stop pulling frames;
-// frames still outstanding can still be copied and must still be released.
+// frames still outstanding can still be referenced and must still be released.
 void inara_pw_request_stop(inara_pw *pw);
 
 // inara_pw_destroy tears down the stream and frees the handle. Every raw

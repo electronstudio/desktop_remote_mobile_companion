@@ -15,10 +15,12 @@
 //     run (permissions are deliberately not persisted).
 //   - pipewire_linux.c + pipewire_cgo_linux.go: a libpipewire client stream
 //     connected to the portal's remote/node, negotiating raw 32/24-bit RGB
-//     frames over shared memory. Dequeued PipeWire buffers pass through a
-//     single-slot latest-frame queue as zero-copy handles; the capture loop
-//     performs the single per-frame memcpy — straight into the AVFrame that
-//     feeds the filter graph — and then returns the buffer to the stream.
+//     frames over shared memory. The process callback validates each chunk,
+//     makes the single per-frame memcpy into an AVBufferPool entry and returns
+//     the producer buffer immediately. A single-slot latest-frame queue carries
+//     owned pixel references; the capture loop attaches another reference to a
+//     reusable AVFrame feeding the filter graph. Pooled memory is recycled only
+//     after FFmpeg releases all references.
 //     Negotiation reports the compositor's chosen delivery frame rate, which
 //     the streamer adopts for encoding/timestamps (frames arrive at that
 //     cadence; --video-fps only steers the negotiation request).
@@ -242,6 +244,15 @@ func (s *pipewireStreamer) captureLoop() {
 	graphW, graphH := 0, 0
 	var graphPixelFormat astiav.PixelFormat
 
+	// The C bridge owns the AVBufferPool and copied pixels. Reuse one AVFrame
+	// description here; each raw frame attaches a new buffer reference to it.
+	var inputFrame *astiav.Frame
+	defer func() {
+		if inputFrame != nil {
+			inputFrame.Free()
+		}
+	}()
+
 	for {
 		select {
 		case <-s.stop:
@@ -266,25 +277,23 @@ func (s *pipewireStreamer) captureLoop() {
 			return
 		}
 
-		frame := astiav.AllocFrame()
-		if frame == nil {
-			raw.release()
-			log.Printf("video: alloc frame failed")
-			return
+		if inputFrame == nil {
+			inputFrame = astiav.AllocFrame()
+			if inputFrame == nil {
+				raw.release()
+				log.Printf("video: alloc pipewire input frame failed")
+				return
+			}
 		}
-		frame.SetWidth(raw.w)
-		frame.SetHeight(raw.h)
-		frame.SetPixelFormat(raw.pf)
-		if err := frame.AllocBuffer(32); err != nil {
+		inputFrame.Unref()
+		inputFrame.SetWidth(raw.w)
+		inputFrame.SetHeight(raw.h)
+		inputFrame.SetPixelFormat(raw.pf)
+		frame := inputFrame
+		// The C callback already made the only memcpy. Attach an owned buffer
+		// reference instead of retaining (or copying from) the producer mapping.
+		if err := raw.attachTo(frame); err != nil {
 			raw.release()
-			frame.Free()
-			log.Printf("video: alloc frame buffer: %v", err)
-			return
-		}
-		// One memcpy per frame: PipeWire shared buffer -> this frame.
-		if err := raw.copyRawInto(frame); err != nil {
-			raw.release()
-			frame.Free()
 			log.Printf("video: %v", err)
 			continue
 		}
@@ -305,17 +314,14 @@ func (s *pipewireStreamer) captureLoop() {
 			TimeBase:          astiav.NewRational(1, s.cfg.FrameRate),
 		}); err != nil {
 			log.Printf("video: init filter graph: %v", err)
-			frame.Free()
 			return
 		}
 		graphW, graphH, graphPixelFormat = raw.w, raw.h, raw.pf
 
 		if err := s.enc.buffersrcContext.AddFrame(frame, astiav.NewBuffersrcFlags(astiav.BuffersrcFlagKeepRef)); err != nil {
 			log.Printf("video: add frame to filter: %v", err)
-			frame.Free()
 			continue
 		}
-		frame.Free()
 
 		for {
 			s.enc.filteredFrame.Unref()

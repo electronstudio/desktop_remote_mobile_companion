@@ -1,13 +1,11 @@
 //go:build linux
 
-// Go wrapper over the libpipewire C bridge in pipewire_linux.c. Frames come
-// out of the bridge as raw handles over dequeued PipeWire buffers
-// (inara_pw_read_raw); copyRawInto performs the single per-frame memcpy —
-// straight into an avbuffer belonging to an astiav.Frame — after which the
-// handle is released, returning the PipeWire buffer to the stream. The
-// capture itself is driven from the pipewireStreamer in
-// video_pipewire_linux.go; the xdg-desktop-portal session that provides the
-// remote fd and node id lives in portal_linux.go.
+// Go wrapper over the libpipewire C bridge in pipewire_linux.c. The C process
+// callback makes the single pixel copy and immediately returns each producer
+// buffer. readRaw receives owned AVBufferRef-backed handles; attachTo attaches
+// another reference to the caller's reusable astiav.Frame, then release drops
+// the queued handle's reference. The capture itself is driven from
+// video_pipewire_linux.go; the portal session lives in portal_linux.go.
 
 package video
 
@@ -22,6 +20,7 @@ package video
 #cgo pkg-config: libavutil
 #include <stdlib.h>
 #include <stdint.h>
+#include <libavutil/buffer.h>
 #include <libavutil/frame.h>
 #include "pipewire_linux.h"
 */
@@ -88,14 +87,15 @@ func (c *pwCapture) negotiatedFramerate() int {
 	return int((uint32(n) + uint32(d)/2) / uint32(d))
 }
 
-// pwRawFrame is a dequeued PipeWire buffer available for reading. Copy it
-// with copyRawInto, then release it (which re-queues the buffer).
+// pwRawFrame owns copied pixels independent of the producer buffer's life.
+// attachTo references those pixels from an AVFrame; release frees the handle.
 type pwRawFrame struct {
-	c  *pwCapture
-	f  *C.inara_pw_raw_frame
-	w  int
-	h  int
-	pf astiav.PixelFormat
+	c      *pwCapture
+	f      *C.inara_pw_raw_frame
+	w      int
+	h      int
+	stride int
+	pf     astiav.PixelFormat
 }
 
 // readRaw blocks until a frame is captured, the stream errors, or stopping
@@ -125,28 +125,31 @@ func (c *pwCapture) readRaw() (*pwRawFrame, error) {
 		C.inara_pw_raw_frame_release(c.h, cf)
 		return nil, err
 	}
-	return &pwRawFrame{c: c, f: cf, w: int(w), h: int(h), pf: pf}, nil
+	return &pwRawFrame{c: c, f: cf, w: int(w), h: int(h), stride: int(stride), pf: pf}, nil
 }
 
-// copyRawInto copies the captured pixels into frame's buffer. The frame
-// must already have width/height/pixel format set and an allocated buffer
-// (AllocBuffer). This is the single memcpy each frame undergoes between the
-// PipeWire shared buffer and the filter graph.
-func (r *pwRawFrame) copyRawInto(frame *astiav.Frame) error {
+// attachTo attaches an independent reference to the already-copied pixels.
+// frame must have been unref'd and have its dimensions/pixel format set. No
+// pixel copy is needed here, and the raw handle can be released immediately
+// after this returns.
+func (r *pwRawFrame) attachTo(frame *astiav.Frame) error {
 	af := (*C.AVFrame)(frame.UnsafePointer())
-	if af == nil || af.data[0] == nil {
-		return errors.New("video: pipewire copy into frame without buffer")
+	if af == nil {
+		return errors.New("video: pipewire attach to nil frame")
 	}
-	if rc := C.inara_pw_copy_frame(r.f, af.data[0], C.int32_t(af.linesize[0])); rc != 0 {
-		return fmt.Errorf("video: pipewire copy frame failed (linesize %d too small for %dpx)",
-			int(af.linesize[0]), r.w)
+	ref := (*C.AVBufferRef)(C.inara_pw_raw_frame_buffer_ref(r.f))
+	if ref == nil {
+		return errors.New("video: reference pipewire frame buffer")
 	}
+	af.buf[0] = ref
+	af.data[0] = ref.data
+	af.linesize[0] = C.int32_t(r.stride)
 	return nil
 }
 
-// release returns the frame's PipeWire buffer to the stream and frees the
-// handle. It must be called exactly once per raw frame, before the capture
-// is destroyed, and is idempotent.
+// release drops the handle's owned pixel reference and frees it. The
+// producer buffer was returned by the C process callback. release is
+// idempotent and must be called before the capture is destroyed.
 func (r *pwRawFrame) release() {
 	if r != nil && r.f != nil {
 		C.inara_pw_raw_frame_release(r.c.h, r.f)
