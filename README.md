@@ -6,16 +6,18 @@ Connect your mobile device wirelessly to your PC and use it as:
 
 | Feature               | Linux Wayland | Linux X11 | Windows | Macos |
 |-----------------------|---------------|-----------|---------|-------|
-| Trackpad              | ✅            | ✅       | ❌      | ❌    |
-| Graphics tablet       | ✅            | ✅       | ✅     | ❌    |
-| Display mirror        | ✅            | ✅       | ✅     | ❌    |
-| ~~Camera~~            | ❌             | ❌        | ❌      | ❌    |
-| ~~Microphone~~        | ❌             | ❌        | ❌      | ❌    |
-| ~~Keyboard~~          | ❌             | ❌        | ❌      | ❌    |
-| ~~Clipboard~~         | ❌             | ❌        | ❌      | ❌    |
-| ~~Extra display~~     | ❌             | ❌        | ❌      | ❌    |
-| ~~Game controller~~   | ❌             | ❌        | ❌      | ❌    |
-| ~~File send/receive~~ | ❌             | ❌        | ❌      | ❌    |
+| Trackpad              | ✅            | ✅        | ❌      | ❌    |
+| Graphics tablet       | ✅            | ✅        | ✅      | ❌    |
+| Display mirror        | ✅            | ✅        | ✅      | ❌    |
+| ...multiple monitors  | ✅            | ❌        | ✅      | ❌    |
+| ...virtual display   | ✅            | ❌        | ❌      | ❌    |
+| ~~Camera~~            | ❌            | ❌        | ❌      | ❌    |
+| ~~Microphone~~        | ❌            | ❌        | ❌      | ❌    |
+| ~~Keyboard~~          | ❌            | ❌        | ❌      | ❌    |
+| ~~Clipboard~~         | ❌            | ❌        | ❌      | ❌    |
+| ~~Extra display~~     | ❌            | ❌        | ❌      | ❌    |
+| ~~Game controller~~   | ❌            | ❌        | ❌      | ❌    |
+| ~~File send/receive~~ | ❌            | ❌        | ❌      | ❌    |
 
 Tested desktops: Gnome Wayland, XFCE X11, Windows 11.
 
