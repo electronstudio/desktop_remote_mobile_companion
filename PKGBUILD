@@ -1,33 +1,33 @@
 # Maintainer: Richard Smith <aur@electronstudio.co.uk>
-pkgname=desktop-remote-mobile-companion-git
-pkgver=0  # placeholder, overwritten by pkgver()
+pkgname=inara
+conflicts=('inara-git')
+pkgver=0.7.0
 pkgrel=1
-pkgdesc="Connect your mobile device wirelessly to your PC and use it as trackpad, graphics tablet, etc"
+pkgdesc="Use mobile device as trackpad, graphics tablet, for PC."
 arch=('x86_64')
 url="https://github.com/electronstudio/desktop_remote_mobile_companion"
 license=('GPL-3.0-only')
-depends=('ffmpeg' 'gcc-libs' 'libglvnd' 'mesa' 'libx11' 'libxcursor' 'libxrandr' 'libxinerama' 'libxi' 'wayland')
-makedepends=('go>=1.24')
+depends=('x264' 'gcc-libs' 'libglvnd' 'mesa' 'libx11' 'libxcursor' 'libxrandr' 'libxinerama' 'libxi' 'wayland' 'libxkbcommon' 'libvdpau' 'alsa-lib' 'hicolor-icon-theme' 'libva' 'sndio' 'libxv')
+makedepends=('go>=1.26' 'nasm')
 source=(
-  "git+https://github.com/electronstudio/desktop_remote_mobile_companion.git"
+  "$pkgname-$pkgver.tar.gz::https://github.com/electronstudio/desktop_remote_mobile_companion/archive/refs/tags/v$pkgver.tar.gz"
 )
-sha256sums=('SKIP')
-
-pkgver() {
-  cd "$srcdir/desktop_remote_mobile_companion"
-  local base=$(cat server/VERSION)
-  printf "%s.r%s.%s" "$base" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
-}
+sha256sums=('d7bf6223265322d1d9f5d5421f91434a406391bbdee14b95b3d0b36ed7118045')
 
 build() {
-  cd "$srcdir/desktop_remote_mobile_companion"
+  cd "$srcdir/desktop_remote_mobile_companion-$pkgver"
   export GOFLAGS=-buildvcs=false
-  go build -o companion ./cmd/companion
-  go build -tags migrated_fynedo -o companion_gui ./cmd/companion_gui
+  export CGO_CFLAGS=""
+  export CGO_LDFLAGS=""
+  export CFLAGS="-march=native -O3"
+  export CXXFLAGS="-march=native -O3"
+  export LDFLAGS=""
+  export LTOFLAGS=""
+  make -f Makefile
 }
 
 package() {
-  cd "$srcdir/desktop_remote_mobile_companion"
+  cd "$srcdir/desktop_remote_mobile_companion-$pkgver"
   make -f Makefile install DESTDIR="$pkgdir" PREFIX=/usr
   rm -f "$pkgdir/usr/share/applications/mimeinfo.cache"
   rm -f "$pkgdir/usr/share/icons/hicolor/icon-theme.cache"

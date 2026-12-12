@@ -3,10 +3,16 @@ package signaling
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/electronstudio/desktop_remote_mobile_companion/input"
 	"github.com/electronstudio/desktop_remote_mobile_companion/video"
+	"github.com/gorilla/websocket"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -14,9 +20,10 @@ import (
 // policy in maybeAddVideoTrack without a real capture pipeline. It mirrors
 // video/video_contract_test.go's fakeStreamer.
 type fakeStreamer struct {
-	track  *webrtc.TrackLocalStaticSample
-	starts int
-	stops  int
+	track            *webrtc.TrackLocalStaticSample
+	starts           int
+	stops            int
+	keyframeRequests int
 }
 
 func newFakeStreamer() *fakeStreamer {
@@ -30,6 +37,7 @@ func newFakeStreamer() *fakeStreamer {
 func (f *fakeStreamer) Start()                                { f.starts++ }
 func (f *fakeStreamer) Stop()                                 { f.stops++ }
 func (f *fakeStreamer) Track() *webrtc.TrackLocalStaticSample { return f.track }
+func (f *fakeStreamer) RequestKeyFrame()                      { f.keyframeRequests++ }
 
 // fakeProc is an input.EventProcessor that records the events it receives. It
 // does NOT implement input.Activator, modeling the trackpad.
@@ -168,6 +176,20 @@ func TestHandleDataMessageRouting(t *testing.T) {
 	}
 }
 
+// TestHandleDataMessageNilProcessor reproduces the reported segfault: a
+// device whose registration failed at startup leaves a nil interface in the
+// route map, and the first event routed to it must be logged and dropped,
+// not jump through a nil itab and crash the process.
+func TestHandleDataMessageNilProcessor(t *testing.T) {
+	s := &Session{
+		remote:     "test",
+		processors: map[string]input.EventProcessor{"trackpad": nil},
+	}
+	// pointer event and activate on the nil device: no panic.
+	s.handleDataMessage([]byte(`{"device":"trackpad","type":"pointermove","w":1,"h":1,"t":[{"id":1,"x":0.5,"y":0.5}]}`))
+	s.handleDataMessage([]byte(`{"device":"trackpad","type":"activate","active":true}`))
+}
+
 // TestMaybeAddVideoTrack covers the fail-open policy: every precondition
 // missing or construction step failing returns nil and leaves the connection
 // intact, while the happy path adds the track and stores the streamer.
@@ -227,6 +249,69 @@ func TestMaybeAddVideoTrack(t *testing.T) {
 	if fake.stops != 0 {
 		t.Errorf("success: Stop must not be called, got %d", fake.stops)
 	}
+}
+
+func TestHandleVideoRTCPRequestsKeyframes(t *testing.T) {
+	s := &Session{remote: "test"}
+	fake := newFakeStreamer()
+
+	s.handleVideoRTCP([]rtcp.Packet{
+		&rtcp.ReceiverReport{},
+		&rtcp.TransportLayerNack{MediaSSRC: 1},
+		&rtcp.PictureLossIndication{MediaSSRC: 1},
+		&rtcp.FullIntraRequest{MediaSSRC: 1},
+	}, fake)
+
+	if got, want := fake.keyframeRequests, 2; got != want {
+		t.Fatalf("keyframe requests = %d, want %d (PLI and FIR only)", got, want)
+	}
+}
+
+// TestCloseUnblocksRun confirms Close makes a running Session return from
+// Run (the property server.Shutdown relies on, since http.Server.Shutdown
+// does not close hijacked WebSocket connections) and that Close is safe to
+// call twice.
+func TestCloseUnblocksRun(t *testing.T) {
+	upsgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := upsgrader.Upgrade(w, r, nil); err != nil {
+			return
+		}
+		// Keep the server side open: the test only needs a live peer socket.
+		select {}
+	}))
+	defer srv.Close()
+
+	// The Session needs any live websocket: use the client end of the pair
+	// (Close/runLoop treat it symmetrically).
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := New(Config{WS: conn, Remote: "test", Processors: map[string]input.EventProcessor{}})
+	done := make(chan struct{})
+	go func() {
+		_ = s.Run()
+		close(done)
+	}()
+
+	s.Close()
+	s.Close() // second call must be a harmless no-op
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after Close")
+	}
+}
+
+// TestCloseWithoutWs confirms Close is safe on a Session that never got a
+// WebSocket (e.g. constructed for unit tests).
+func TestCloseWithoutWs(t *testing.T) {
+	s := &Session{remote: "test"}
+	s.Close()
 }
 
 // TestNewDefaultsNewVideo confirms New supplies video.New when Config.NewVideo

@@ -9,6 +9,8 @@ on:
 
 env:
   FFMPEG_VERSION: "8.1.2"
+  # x264 commit (stable branch), pinned for reproducible builds.
+  X264_REF: "31e19f92f00c7003fa115047ce50978bc98c3a0d"
 
 jobs:
   get-version:
@@ -24,13 +26,16 @@ jobs:
 
   build-linux:
     needs: get-version
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     env:
       FFMPEG_PREFIX: ${{ github.workspace }}/ffmpeg
       CGO_ENABLED: "1"
       CGO_CFLAGS: -I${{ github.workspace }}/ffmpeg/include
-      CGO_LDFLAGS: -L${{ github.workspace }}/ffmpeg/lib
+      # FFmpeg's libavcodec.pc does not list x264 in Requires.private, so add
+      # it (and its static deps) explicitly or the final link fails with
+      # undefined x264_* references.
+      CGO_LDFLAGS: -L${{ github.workspace }}/ffmpeg/lib -lx264 -lstdc++ -lm -lpthread -ldl
       PKG_CONFIG_PATH: ${{ github.workspace }}/ffmpeg/lib/pkgconfig
       PKG_CONFIG: pkg-config --static
 
@@ -52,10 +57,13 @@ jobs:
             pkg-config \
             libdrm-dev \
             libva-dev \
+            libpipewire-0.3-dev \
             libgl1 libegl1 libwayland-client0 libwayland-cursor0 \
             libwayland-egl1 libx11-6 libxcursor1 libxrandr2 libxinerama1 libxi6 \
             libxkbcommon-dev libgl1-mesa-dev libopengl-dev libxcursor-dev libxrandr-dev \
-            libxinerama-dev libxi-dev libxft-dev libxxf86vm-dev 
+            libxinerama-dev libxi-dev libxft-dev libxxf86vm-dev libnuma1 libnuma-dev \
+            desktop-file-utils
+
 
       - name: Cache FFmpeg build
         id: cache-ffmpeg
@@ -63,6 +71,34 @@ jobs:
         with:
           path: ${{ github.workspace }}/ffmpeg
           key: ffmpeg-${{ env.FFMPEG_VERSION }}-linux-ubuntu22.04-${{ hashFiles('.github/workflows/build.yml') }}
+
+      # Install into the FFmpeg prefix (writable without sudo, covered by
+      # the FFmpeg cache, and already on PKG_CONFIG_PATH) rather than the
+      # default /usr/local, which the runner user cannot write to.
+      - name: Build nv-codec-headers
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone https://git.videolan.org/git/ffmpeg/nv-codec-headers.git
+          cd nv-codec-headers
+          make install PREFIX="${{ env.FFMPEG_PREFIX }}"
+
+      - name: Build x264 from source
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -L -o /tmp/x264.tar.gz "https://code.videolan.org/videolan/x264/-/archive/${{ env.X264_REF }}/x264-${{ env.X264_REF }}.tar.gz"
+          tar -C /tmp -xzf /tmp/x264.tar.gz
+          cd "/tmp/x264-${{ env.X264_REF }}"
+          ./configure \
+            --prefix="${{ env.FFMPEG_PREFIX }}" \
+            --enable-static \
+            --disable-shared \
+            --disable-cli \
+            --disable-opencl \
+            --enable-pic
+          make -j"$(nproc)"
+          make install
 
       - name: Build FFmpeg from source
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -77,8 +113,11 @@ jobs:
             --disable-shared \
             --enable-gpl \
             --enable-version3 \
+            --enable-libx264 \
+            --enable-nvenc \
             --enable-libdrm \
             --enable-vaapi \
+            --enable-swresample \
             --disable-doc \
             --disable-programs \
             --disable-ffplay \
@@ -87,31 +126,40 @@ jobs:
           make install
 
       - name: Build
-        run: go build -o companion -ldflags "-s -w -linkmode external" ./cmd/companion
+        run: go build -o inara -ldflags "-s -w -linkmode external" ./cmd/inara
 
-      - name: Build GUI (companion_gui)
-        run: go build -tags migrated_fynedo -o companion_gui -ldflags "-s -w -linkmode external" ./cmd/companion_gui
+      - name: Build GUI (inara_gui)
+        run: go build -tags migrated_fynedo -o inara_gui -ldflags "-s -w -linkmode external" ./cmd/inara_gui
+
+      - name: Build AppImage
+        run: ./scripts/make-appimage.sh inara_gui "${{ needs.get-version.outputs.version }}"
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v7
+        with:
+          name: inara-appimage-x86_64-${{ needs.get-version.outputs.version }}
+          path: dist/inara-x86_64-${{ needs.get-version.outputs.version }}.AppImage
 
       - name: Stage artifact
         run: |
-          name="desktop_remote_mobile_companion-linux-x86_64-${{ needs.get-version.outputs.version }}"
+          name="inara-linux-x86_64-${{ needs.get-version.outputs.version }}"
           mkdir -p "dist/$name"
-          cp companion "dist/$name/"
-          cp companion_gui "dist/$name/"
-          cp README.md LICENSE "dist/$name/"
+          cp inara "dist/$name/"
+          cp inara_gui "dist/$name/"
+          cp README.md LICENSE inara.desktop.in inara.service.in install.sh uninstall.sh server/static/icon-512.png "dist/$name/"
 
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
-          name: desktop_remote_mobile_companion-linux-x86_64-${{ needs.get-version.outputs.version }}
-          path: dist/desktop_remote_mobile_companion-linux-x86_64-${{ needs.get-version.outputs.version }}
+          name: inara-linux-x86_64-${{ needs.get-version.outputs.version }}
+          path: dist/inara-linux-x86_64-${{ needs.get-version.outputs.version }}
 
       - name: Build Debian package
         run: |
           set -euo pipefail
           version="${{ needs.get-version.outputs.version }}-1"
           arch=amd64
-          pkg=desktop-remote-mobile-companion
+          pkg=inara
           root="build/deb/${pkg}"
 
           # Generate shared-library dependencies from the built binaries
@@ -122,19 +170,21 @@ jobs:
           mkdir -p debian
           printf 'Source: %s\nMaintainer: Richard Smith <deb@electronstudio.co.uk>\n\nPackage: %s\nArchitecture: %s\nDescription: temporary control for dpkg-shlibdeps\n' \
             "${pkg}" "${pkg}" "${arch}" > debian/control
-          deps=$(dpkg-shlibdeps -O companion companion_gui \
+          deps=$(dpkg-shlibdeps -O inara inara_gui \
             | sed -e 's/^shlibs:Depends=//' -e 's/, /\n/g' | sort -u | paste -sd, - | sed 's/,/, /g')
           rm -rf debian
           deps="${deps}, libcap2-bin"
 
           # Data tree, mirroring `make install DESTDIR=... PREFIX=/usr`.
-          install -Dm755 companion "${root}/usr/bin/companion"
-          install -Dm755 companion_gui "${root}/usr/bin/companion_gui"
-          mkdir -p "${root}/usr/share/applications"
-          sed 's|@BINDIR@|/usr/bin|' companion.desktop.in \
-            > "${root}/usr/share/applications/companion.desktop"
+          install -Dm755 inara "${root}/usr/bin/inara"
+          install -Dm755 inara_gui "${root}/usr/bin/inara_gui"
+          mkdir -p "${root}/usr/share/applications" "${root}/usr/lib/systemd/user"
+          sed 's|@BINDIR@|/usr/bin|' inara.desktop.in \
+            > "${root}/usr/share/applications/inara.desktop"
+          sed 's|@BINDIR@|/usr/bin|' inara.service.in \
+            > "${root}/usr/lib/systemd/user/inara.service"
           install -Dm644 server/static/icon-512.png \
-            "${root}/usr/share/icons/hicolor/512x512/apps/companion.png"
+            "${root}/usr/share/icons/hicolor/512x512/apps/inara.png"
           install -Dm644 LICENSE \
             "${root}/usr/share/doc/${pkg}/copyright"
 
@@ -151,8 +201,8 @@ jobs:
       - name: Upload Debian package
         uses: actions/upload-artifact@v7
         with:
-          name: desktop_remote_mobile_companion-deb-x86_64-${{ needs.get-version.outputs.version }}
-          path: dist/desktop-remote-mobile-companion_*.deb
+          name: inara-deb-x86_64-${{ needs.get-version.outputs.version }}
+          path: dist/inara_*.deb
 
 
   build-windows:
@@ -180,6 +230,7 @@ jobs:
             make
             diffutils
             patch
+            mingw-w64-x86_64-ffnvcodec-headers
 
       - name: Cache FFmpeg build
         id: cache-ffmpeg
@@ -193,31 +244,59 @@ jobs:
         run: |
           echo "FFMPEG_PREFIX=$(cygpath -u "$GITHUB_WORKSPACE")/ffmpeg" >> "$GITHUB_ENV"
           echo "FFMPEG_TARBALL=$(cygpath -u "$GITHUB_WORKSPACE")/ffmpeg-${FFMPEG_VERSION}.tar.xz" >> "$GITHUB_ENV"
+          echo "X264_TARBALL=$(cygpath -u "$GITHUB_WORKSPACE")/x264-${X264_REF}.tar.gz" >> "$GITHUB_ENV"
 
       # Download outside MSYS2. curl inside the MSYS2/mingw environment
-      # intermittently fails the TLS handshake to ffmpeg.org's CDN with
+      # intermittently fails TLS handshakes with
       # "curl: (35) Recv failure: Connection reset by peer", while the
-      # native Windows curl (Schannel) / Invoke-WebRequest works reliably.
-      - name: Download FFmpeg source
+      # native Windows curl (Schannel) works reliably.
+      - name: Download FFmpeg and x264 sources
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          $url = "https://ffmpeg.org/releases/ffmpeg-${env:FFMPEG_VERSION}.tar.xz"
-          $out = Join-Path $env:GITHUB_WORKSPACE "ffmpeg-${env:FFMPEG_VERSION}.tar.xz"
-          $ok = $false
-          for ($i = 1; $i -le 5; $i++) {
-            Write-Host "Attempt $i downloading $url"
-            try {
-              & curl.exe -L --fail --retry 3 --retry-all-errors --retry-delay 3 `
-                --connect-timeout 30 -o $out $url
-              if ($LASTEXITCODE -eq 0 -and (Test-Path $out)) { $ok = $true; break }
-            } catch {
-              Write-Host "Exception: $_"
+          function Fetch([string]$url, [string]$out) {
+            for ($i = 1; $i -le 5; $i++) {
+              Write-Host "Attempt $i downloading $url"
+              try {
+                & curl.exe -L --fail --retry 3 --retry-all-errors --retry-delay 3 `
+                  --connect-timeout 30 -o $out $url
+                if ($LASTEXITCODE -eq 0 -and (Test-Path $out)) {
+                  Write-Host "Downloaded $((Get-Item $out).Length) bytes to $out"
+                  return
+                }
+              } catch {
+                Write-Host "Exception: $_"
+              }
+              Start-Sleep -Seconds 5
             }
-            Start-Sleep -Seconds 5
+            throw "Failed to download $url after 5 attempts"
           }
-          if (-not $ok) { throw "Failed to download FFmpeg source after 5 attempts" }
-          Write-Host "Downloaded $((Get-Item $out).Length) bytes to $out"
+          Fetch "https://ffmpeg.org/releases/ffmpeg-${env:FFMPEG_VERSION}.tar.xz" `
+                (Join-Path $env:GITHUB_WORKSPACE "ffmpeg-${env:FFMPEG_VERSION}.tar.xz")
+          Fetch "https://code.videolan.org/videolan/x264/-/archive/${env:X264_REF}/x264-${env:X264_REF}.tar.gz" `
+                (Join-Path $env:GITHUB_WORKSPACE "x264-${env:X264_REF}.tar.gz")
+
+      # The AMF repo has grown to ~10k files of test/media content, so clone
+      # only the public headers. Install them into the MinGW64 compiler's
+      # default include path ($MINGW_PREFIX/include/AMF) so no --extra-cflags
+      # is needed; /usr/local/include is the MSYS2 (not mingw-w64) prefix and
+      # is not searched by the mingw-w64 gcc, which caused FFmpeg's configure
+      # to fail its AMF/LoadLibrary checks with "ERROR: amf requested ...".
+      - name: install amf
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git
+          cd AMF
+          git sparse-checkout set amf/public/include
+          # Headers are included as <AMF/core/...>, so the contents of
+          # amf/public/include go into $MINGW_PREFIX/include/AMF.
+          dest="${MINGW_PREFIX}/include/AMF"
+          mkdir -p "$dest"
+          cp -r amf/public/include/* "$dest/"
+          test -f "$dest/core/Version.h"
+          ls "$dest/core/Version.h" "$dest/components/VideoEncoderVCE.h"
 
       - name: Build FFmpeg from source
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -225,34 +304,41 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp
+          export PKG_CONFIG_PATH="${FFMPEG_PREFIX}/lib/pkgconfig"
+
+          # Static-only x264, installed into the same prefix as FFmpeg so
+          # FFmpeg's configure finds it via pkg-config and it is statically
+          # linked into the final binaries.
+          tar -C /tmp -xzf "${X264_TARBALL}"
+          cd "/tmp/x264-${X264_REF}"
+          ./configure \
+            --prefix="${FFMPEG_PREFIX}" \
+            --enable-static \
+            --disable-shared \
+            --disable-cli \
+            --disable-opencl \
+            --enable-pic
+          make -j"$(nproc)"
+          make install
+
           tar -C /tmp -xJf "${FFMPEG_TARBALL}"
           cd "/tmp/ffmpeg-${FFMPEG_VERSION}"
 
-          # Work around Windows command-line length limits when archiving
-          # many object files into the static libraries.
-          patch -p1 <<'PATCH' || true
-          diff --git a/ffbuild/library.mak b/ffbuild/library.mak
-          index 793e9d41fa..e3c15e1d67 100644
-          --- a/ffbuild/library.mak
-          +++ b/ffbuild/library.mak
-          @@ -35,7 +35,8 @@ OBJS += $(SHLIBOBJS)
-           endif
-           $(SUBDIR)$(LIBNAME): $(OBJS) $(STLIBOBJS)
-          	$(RM) $@
-          -	$(AR) $(ARFLAGS) $(AR_O) $^
-          +	$(file > objs.txt, $^)
-          +	$(AR) $(ARFLAGS) $(AR_O) @objs.txt
-          	$(RANLIB) $@
-
-           install-headers: install-lib$(NAME)-headers install-lib$(NAME)-pkgconfig
-          PATCH
-
+          # FFmpeg >= 8.0 supports GNU ar response files natively
+          # (configure auto-detects them and ffbuild/library.mak passes the
+          # object list via a response file), so the long-command-line
+          # workaround patch is no longer needed.
           ./configure \
+            --extra-cflags="-I/usr/local/include/AMF" \
             --prefix="${FFMPEG_PREFIX}" \
             --enable-static \
             --disable-shared \
             --enable-gpl \
             --enable-version3 \
+            --enable-libx264 \
+            --enable-nvenc \
+            --enable-swresample \
+            --enable-amf \
             --disable-doc \
             --disable-programs \
             --disable-ffplay \
@@ -268,7 +354,7 @@ jobs:
         shell: msys2 {0}
         run: |
           echo "CGO_CFLAGS=-I$FFMPEG_PREFIX/include" >> $GITHUB_ENV
-          echo "CGO_LDFLAGS=-L$FFMPEG_PREFIX/lib -lntdll -lsetupapi" >> $GITHUB_ENV
+          echo "CGO_LDFLAGS=-L$FFMPEG_PREFIX/lib -static -static-libgcc -static-libstdc++ -lntdll -lsetupapi -lx264" >> $GITHUB_ENV
           echo "PKG_CONFIG_PATH=$FFMPEG_PREFIX/lib/pkgconfig" >> $GITHUB_ENV
           echo "PKG_CONFIG=pkg-config --static" >> $GITHUB_ENV
 
@@ -280,28 +366,29 @@ jobs:
           which pkg-config
           pkg-config --version
           ls -la "$FFMPEG_PREFIX/lib/pkgconfig/" || true
-          pkg-config --list-all | grep -i '^libav' || true
+          pkg-config --list-all | grep -iE '^(libav|x264)' || true
           pkg-config --cflags libavcodec || true
 
       - name: Build
         shell: msys2 {0}
         run: |
           export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig"
-          go build -ldflags "-s -w -linkmode external" -o companion.exe ./cmd/companion
+          go build -ldflags "-s -w -linkmode external" -o inara.exe ./cmd/inara
+          go build -tags migrated_fynedo -ldflags "-H=windowsgui -s -w -linkmode external" -o inara_gui.exe ./cmd/inara_gui
 
       - name: Stage artifact
         shell: msys2 {0}
         run: |
-          name="desktop_remote_mobile_companion-windows-x86_64-${{ needs.get-version.outputs.version }}"
+          name="inara-windows-x86_64-${{ needs.get-version.outputs.version }}"
           mkdir -p "dist/$name"
-          cp companion.exe "dist/$name/"/
+          cp inara.exe inara_gui.exe "dist/$name/"
           cp README.md LICENSE "dist/$name/"
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
-          name: desktop_remote_mobile_companion-windows-x86_64-${{ needs.get-version.outputs.version }}
-          path: dist/desktop_remote_mobile_companion-windows-x86_64-${{ needs.get-version.outputs.version }}
+          name: inara-windows-x86_64-${{ needs.get-version.outputs.version }}
+          path: dist/inara-windows-x86_64-${{ needs.get-version.outputs.version }}
 
 #  build-flatpak:
 #    needs: get-version
@@ -322,12 +409,12 @@ jobs:
 #
 #      - name: Build flatpak
 #        run: |
-#          flatpak-builder --user --repo repo --force-clean build-dir flatpak/uk.co.electronstudio.desktop_remote_mobile_companion.yaml
-#          flatpak build-bundle repo low_latency_dictation.flatpak uk.co.electronstudio.desktop_remote_mobile_companion
+#          flatpak-builder --user --repo repo --force-clean build-dir flatpak/uk.co.electronstudio.inara.yaml
+#          flatpak build-bundle repo low_latency_dictation.flatpak uk.co.electronstudio.inara
 #
 #      - name: Stage artifact
 #        run: |
-#          name="desktop_remote_mobile_companion-flatpak-x86_64-${{ needs.get-version.outputs.version }}"
+#          name="inara-flatpak-x86_64-${{ needs.get-version.outputs.version }}"
 #          mkdir -p "dist/$name"
 #          cp low_latency_dictation.flatpak "dist/$name/"
 #          cp README.md LICENSE "dist/$name/"
@@ -335,8 +422,8 @@ jobs:
 #      - name: Upload bundle
 #        uses: actions/upload-artifact@v7
 #        with:
-#          name: desktop_remote_mobile_companion-flatpak-x86_64-${{ needs.get-version.outputs.version }}
-#          path: dist/desktop_remote_mobile_companion-flatpak-x86_64-${{ needs.get-version.outputs.version }}
+#          name: inara-flatpak-x86_64-${{ needs.get-version.outputs.version }}
+#          path: dist/inara-flatpak-x86_64-${{ needs.get-version.outputs.version }}
 
   combine:
     needs: [get-version, build-linux, build-windows]
@@ -347,21 +434,28 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-          pattern: desktop_remote_mobile_companion-*-${{ needs.get-version.outputs.version }}
+          pattern: inara-*-${{ needs.get-version.outputs.version }}
 
       - name: Build combined archives
         run: |
+          sudo apt update
+          sudo apt install -y makeself
           version="${{ needs.get-version.outputs.version }}"
-          outdir="dist/desktop_remote_mobile_companion-all-$version"
+          outdir="dist/inara-all-$version"
           mkdir -p "$outdir"
-          for dir in artifacts/desktop_remote_mobile_companion-*; do
+          for dir in artifacts/inara-*; do
             name=$(basename "$dir")
-            if [[ "$name" == desktop_remote_mobile_companion-linux-* ]]; then
-              chmod +x "artifacts/$name/companion"
-              chmod +x "artifacts/$name/companion_gui"
+            if [[ "$name" == inara-linux-* ]]; then
+              chmod +x "artifacts/$name/inara"
+              chmod +x "artifacts/$name/inara_gui"
+              chmod +x "artifacts/$name/install.sh"
+              chmod +x "artifacts/$name/uninstall.sh"
               (cd artifacts && tar -cJf "../$outdir/$name.tar.xz" "$name")
-            elif [[ "$name" == desktop_remote_mobile_companion-deb-* ]]; then
+              makeself --xz "artifacts/$name" "$outdir/$name.installer.run" "Inara installer" ./install.sh
+            elif [[ "$name" == inara-deb-* ]]; then
               cp "artifacts/$name"/*.deb "$outdir/"
+            elif [[ "$name" == inara-appimage-* ]]; then
+              cp "artifacts/$name"/*.AppImage "$outdir/"
             else
               (cd artifacts && zip -r "../$outdir/$name.zip" "$name")
             fi
@@ -370,5 +464,5 @@ jobs:
       - name: Upload combined artifact
         uses: actions/upload-artifact@v7
         with:
-          name: desktop_remote_mobile_companion-all-${{ needs.get-version.outputs.version }}
-          path: dist/desktop_remote_mobile_companion-all-${{ needs.get-version.outputs.version }}
+          name: inara-all-${{ needs.get-version.outputs.version }}
+          path: dist/inara-all-${{ needs.get-version.outputs.version }}

@@ -28,10 +28,81 @@
     });
   }
 
-  document.querySelectorAll('.log-version').forEach(el => {
+  document.querySelectorAll('.log-version-text').forEach(el => {
     if (window.APP_VERSION) {
       el.textContent = 'v' + window.APP_VERSION;
     }
+  });
+
+  // --- Fullscreen toggle -------------------------------------------------
+  // A button in each log panel header toggles fullscreen. This is the only
+  // way to hide the browser chrome on a page that is not installed as a
+  // PWA: requestFullscreen requires a user gesture (always satisfied here,
+  // as it runs from a click), and on Android it also hides the status and
+  // nav bars. iPadOS Safari 16.4+ supports it but needs the webkit prefix.
+  function syncFullscreenButtons() {
+    const fs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    document.querySelectorAll('.fullscreen-btn').forEach(btn => {
+      btn.classList.toggle('is-fullscreen', fs);
+    });
+  }
+
+  document.querySelectorAll('.fullscreen-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const docEl = document.documentElement;
+      try {
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+          const exit = document.exitFullscreen || document.webkitExitFullscreen;
+          if (exit) await exit.call(document);
+        } else {
+          const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+          if (!req) {
+            log('Fullscreen is not supported by this browser', 'err');
+            return;
+          }
+          await req.call(docEl);
+        }
+      } catch (err) {
+        log('Fullscreen request failed: ' + err.message, 'err');
+      }
+    });
+  });
+
+  document.addEventListener('fullscreenchange', syncFullscreenButtons);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenButtons);
+  syncFullscreenButtons();
+
+  // --- Certificate install help ------------------------------------------
+  // The shield button in each log panel header opens a help screen that
+  // lets the user download the server's local CA certificate (/ca.crt) and
+  // walks them through trusting it, which removes the certificate warning
+  // and unlocks PWA install + secure-context WebRTC. The CA fingerprint
+  // injected into the page is reformatted to the colon-separated style OS
+  // install dialogs show. The instructions list matching this device is
+  // expanded by default.
+  const certOverlay = document.getElementById('cert-overlay');
+  const certFpEl = document.querySelector('.cert-fp');
+  if (certFpEl) {
+    const raw = certFpEl.textContent.replace(/[^0-9a-f]/gi, '');
+    certFpEl.textContent = (raw.match(/.{2}/g) || []).join(':').toUpperCase();
+  }
+  {
+    const ua = navigator.userAgent;
+    let platform = 'desktop';
+    if (/Android/i.test(ua)) platform = 'android';
+    else if (/iPhone|iPad|iPod/i.test(ua)) platform = 'ios';
+    certOverlay.querySelectorAll('.cert-steps').forEach(d => {
+      d.open = d.dataset.platform === platform;
+    });
+  }
+  document.querySelectorAll('.cert-btn').forEach(btn => {
+    btn.addEventListener('click', () => { certOverlay.hidden = false; });
+  });
+  document.getElementById('cert-close').addEventListener('click', () => {
+    certOverlay.hidden = true;
+  });
+  document.getElementById('cert-reload').addEventListener('click', () => {
+    location.reload();
   });
 
   function sendPointerSample(type, e, device, surface) {
@@ -412,12 +483,143 @@
     }
   }
 
+  // --- Passcode authentication -------------------------------------------
+  // When the server is started with --passcode, /signal refuses the
+  // WebSocket upgrade without a session cookie. The cookie is obtained by
+  // POSTing the passcode to /auth; it is HttpOnly, so this script never sees
+  // it — it only asks /auth (GET) whether a passcode is required and
+  // whether this browser already has a valid session, and shows the
+  // full-screen prompt when not. The prompt replaces (rather than crashes
+  // into) the reconnect loop: connect() is only ever called once
+  // authenticated, so a 403-rejected handshake cannot spin the backoff.
+  const authOverlay = document.getElementById('auth-overlay');
+  const authForm = document.getElementById('auth-form');
+  const authInput = document.getElementById('auth-passcode');
+  const authError = document.getElementById('auth-error');
+  const authSubmit = document.getElementById('auth-submit');
+
+  function showAuthOverlay() {
+    authOverlay.hidden = false;
+    authInput.focus();
+  }
+
+  function hideAuthOverlay() {
+    authOverlay.hidden = true;
+  }
+
+  async function checkAuthStatus() {
+    try {
+      const res = await fetch('/auth', { cache: 'no-store' });
+      return await res.json(); // { required, authenticated }
+    } catch (err) {
+      // Server unreachable (e.g. mid-restart): don't gate on auth; let the
+      // WebSocket reconnect loop handle the backoff.
+      return { required: false, authenticated: true };
+    }
+  }
+
+  // --- Server version check ---------------------------------------------
+  // The client learns its own version from window.APP_VERSION (injected
+  // into index.html). If the server binary was updated while this page was
+  // open — or while a stale copy of the page survived somewhere (cache,
+  // legacy service worker, installed PWA) — /version reports a different
+  // version and we reload once to pick up the new client assets.
+  //
+  // The sessionStorage flag guards against a reload loop: if the reload
+  // cannot actually replace the stale page (e.g. a service worker still
+  // pins the old index.html), the same version mismatch reappears after
+  // the reload. Rather than loop forever we then keep the old code
+  // running and just warn; the user can still clear site data manually.
+  // A successful reload clears the flag again so a later update to a
+  // *different* version reloads normally.
+  const VERSION_RELOAD_KEY = 'inara-version-reload';
+
+  async function fetchServerVersion() {
+    try {
+      const res = await fetch('/version', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data && typeof data.version === 'string' ? data.version : null;
+    } catch (err) {
+      // Server unreachable (e.g. mid-restart): not a version problem, let
+      // the reconnect loop handle the backoff.
+      return null;
+    }
+  }
+
+  // Returns true when a reload was just triggered (caller must not
+  // continue starting connections; the page is about to be replaced).
+  async function checkServerVersion() {
+    if (!window.APP_VERSION) return false;
+    const v = await fetchServerVersion();
+    if (!v || v === window.APP_VERSION) {
+      try { sessionStorage.removeItem(VERSION_RELOAD_KEY); } catch (e) { /* ignore */ }
+      return false;
+    }
+    let alreadyTried = false;
+    try { alreadyTried = sessionStorage.getItem(VERSION_RELOAD_KEY) === v; } catch (e) { /* ignore */ }
+    if (alreadyTried) {
+      log(`Server updated to v${v} but the cached page cannot be replaced — continuing with stale v${window.APP_VERSION}; clear this browser's site data for this host`, 'err');
+      return false;
+    }
+    try { sessionStorage.setItem(VERSION_RELOAD_KEY, v); } catch (e) { /* ignore */ }
+    log(`Server updated to v${v} (client is v${window.APP_VERSION}) — reloading`, 'err');
+    closeOldConnections();
+    location.reload();
+    return true;
+  }
+
+  // Connect only once the session is authenticated. Also used for every
+  // reconnect so that a server restart (which invalidates all cookies — the
+  // session token is per-run) cleanly brings the passcode prompt back
+  // instead of looping on rejected handshakes.
+  async function startWhenAuthed() {
+    if (await checkServerVersion()) return; // reloading for a server update
+    const status = await checkAuthStatus();
+    if (status.required && !status.authenticated) {
+      log('Passcode required', 'err');
+      showAuthOverlay();
+      return;
+    }
+    hideAuthOverlay();
+    connect();
+  }
+
+  authForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    authError.hidden = true;
+    authSubmit.disabled = true;
+    try {
+      const res = await fetch('/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({ passcode: authInput.value })
+      });
+      if (res.ok) {
+        authInput.value = '';
+        log('Authenticated', 'ok');
+        hideAuthOverlay();
+        connect();
+      } else {
+        authError.textContent = 'Wrong passcode — try again';
+        authError.hidden = false;
+        authInput.select();
+      }
+    } catch (err) {
+      authError.textContent = 'Could not reach the server';
+      authError.hidden = false;
+    } finally {
+      authSubmit.disabled = false;
+    }
+  });
+
   function scheduleReconnect(reason) {
     if (conn.reconnectTimer) return;
     log(`${reason} — reconnecting in ${conn.reconnectDelay}ms...`, 'err');
     conn.reconnectTimer = setTimeout(() => {
       conn.reconnectTimer = null;
-      connect();
+      startWhenAuthed();
     }, conn.reconnectDelay);
     conn.reconnectDelay = Math.min(conn.reconnectDelay * 2, conn.maxReconnectDelay);
   }
@@ -574,7 +776,7 @@
   }
 
   document.querySelectorAll('.area').forEach(initArea);
-  connect();
+  startWhenAuthed();
 
   // We no longer register a service worker. A SW intercepted top-level
   // navigation, which prevented iOS Safari from showing the "accept
@@ -609,15 +811,13 @@
   let lastOrientation = null;
 
   function isLandscape() {
-    if (typeof window.orientation === 'number') {
-      return Math.abs(window.orientation) === 90;
-    }
-    if (window.screen && window.screen.orientation && window.screen.orientation.angle != null) {
-      return Math.abs(window.screen.orientation.angle) === 90;
-    }
-    // Fallback when no orientation API is available (or reports a stale
-    // value during the rotation transition): compare the actual viewport
-    // dimensions. At resize-event time these are settled and reliable.
+    // Purely geometric, based on the viewport the layout actually sits in.
+    // window.orientation / screen.orientation.angle report the rotation
+    // RELATIVE to the device's natural orientation, so on devices (or AVDs)
+    // whose natural orientation is landscape they return 0 for landscape
+    // and +-90 for portrait, inverting an angle == 90 test. window.orientation
+    // is also deprecated, and the two APIs disagree on sign across browsers.
+    // The viewport dimensions are unambiguous and settled by resize time.
     return window.innerWidth > window.innerHeight;
   }
 
@@ -709,9 +909,21 @@
   splitter.addEventListener('pointercancel', endSplit, { passive: false });
   splitter.addEventListener('contextmenu', e => e.preventDefault());
 
-  window.addEventListener('orientationchange', updateLayout);
+  // Entering/leaving fullscreen changes the viewport size, which fires
+  // resize (handled by updateLayout below); no separate handling needed.
+  // updateLayoutSettled fires updateLayout immediately and again after a
+  // short delay: while a rotation animation is in flight, viewport values
+  // (innerWidth/innerHeight) can still be pre-settlement, so a second pass
+  // fixes up the layout once they have. The resize listener below is the
+  // primary trigger; these two cover engines that surface the orientation
+  // change without a (settled) resize.
+  function updateLayoutSettled() {
+    updateLayout();
+    setTimeout(updateLayout, 300);
+  }
+  window.addEventListener('orientationchange', updateLayoutSettled);
   if (window.screen && window.screen.orientation && window.screen.orientation.addEventListener) {
-    window.screen.orientation.addEventListener('change', updateLayout);
+    window.screen.orientation.addEventListener('change', updateLayoutSettled);
   }
   // resize always fires after a rotation (even when orientationchange does
   // not, or fires before the viewport dimensions have settled), so it is

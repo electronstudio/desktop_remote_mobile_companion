@@ -33,6 +33,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,9 +51,27 @@ type kmsgrabStreamer struct {
 	track *webrtc.TrackLocalStaticSample
 	enc   *encoder
 
+	// crtcID is the DRM CRTC id to capture (--video-display), or 0 for
+	// kmsgrab's default behaviour (first plane with an attached FB). See
+	// display_linux.go.
+	crtcID int64
+
 	stop chan struct{}
 	done chan struct{}
 	pts  int64
+
+	// mu guards started/stopped so Start and Stop are safe in any order and
+	// from concurrent callers. The WebRTC session calls Start on every
+	// PeerConnectionStateConnected transition, which can fire more than
+	// once per connection (e.g. after a transient drop/ICE restart):
+	// spawning a second captureLoop would double-close done (panic: close
+	// of closed channel) and race two goroutines on the FFmpeg contexts.
+	// Conversely Stop before Start (AddTrack failure, or a client that
+	// disconnects before Connected) must not block on done — no capture
+	// goroutine will ever close it.
+	mu      sync.Mutex
+	started bool
+	stopped bool
 
 	// framesWritten counts H264 samples pushed to the track, for periodic
 	// stats logging. Read/written atomically so it is safe from the capture
@@ -86,8 +106,10 @@ func newStreamer(cfg Config) (Streamer, error) {
 		return newKmsgrabStreamer(cfg)
 	case "x11grab":
 		return newX11grabStreamer(cfg)
+	case "pipewire":
+		return newPipewireStreamer(cfg)
 	default:
-		return nil, fmt.Errorf("video: unsupported source %q on linux (want kmsgrab or x11grab)", cfg.Source)
+		return nil, fmt.Errorf("video: unsupported source %q on linux (want kmsgrab, x11grab or pipewire)", cfg.Source)
 	}
 }
 
@@ -111,6 +133,16 @@ func newKmsgrabStreamer(cfg Config) (*kmsgrabStreamer, error) {
 		}
 		cfg.CardPath = card
 	}
+	// Resolve --video-display to a CRTC id before anything else so an out-of
+	// range index fails fast with the list of available displays.
+	var crtcID int64
+	if cfg.Display >= 0 {
+		var err error
+		crtcID, err = resolveDisplay(cfg.CardPath, cfg.Display)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	track, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264},
@@ -126,11 +158,12 @@ func newKmsgrabStreamer(cfg Config) (*kmsgrabStreamer, error) {
 	}
 
 	s := &kmsgrabStreamer{
-		cfg:   cfg,
-		track: track,
-		enc:   enc,
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
+		cfg:    cfg,
+		track:  track,
+		enc:    enc,
+		crtcID: crtcID,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 
 	log.Printf("video: opening kmsgrab capture pipeline on %s (%dfps, qp %d, low-power %t)", cfg.CardPath, cfg.FrameRate, cfg.QP, cfg.LowPower)
@@ -157,8 +190,17 @@ func newKmsgrabStreamer(cfg Config) (*kmsgrabStreamer, error) {
 
 // Start launches the capture/encode goroutine writing H264 samples to the
 // track returned by Track. It returns immediately. The goroutine runs until
-// Stop is called.
+// Stop is called. Start is idempotent: only the first call launches the
+// goroutine, and a call after Stop is a no-op (see mu/started/stopped).
 func (s *kmsgrabStreamer) Start() {
+	s.mu.Lock()
+	if s.started || s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
+
 	log.Printf("video: starting kmsgrab capture/encode goroutine")
 	go s.captureLoop()
 }
@@ -166,18 +208,27 @@ func (s *kmsgrabStreamer) Start() {
 // Track returns the H264 WebRTC track the encoded samples are written to.
 func (s *kmsgrabStreamer) Track() *webrtc.TrackLocalStaticSample { return s.track }
 
+// RequestKeyFrame schedules an IDR on the capture goroutine's next frame.
+func (s *kmsgrabStreamer) RequestKeyFrame() { s.enc.requestKeyFrame() }
+
 // Stop signals the capture goroutine to stop and frees all resources. It is
-// safe to call multiple times.
+// safe to call multiple times, and safe to call before Start: a pipeline
+// that was never started has no goroutine to wait for.
 func (s *kmsgrabStreamer) Stop() {
-	select {
-	case <-s.stop:
-		// already stopped
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
 		return
-	default:
-		log.Printf("video: stopping kmsgrab capture pipeline")
-		close(s.stop)
 	}
-	<-s.done
+	s.stopped = true
+	started := s.started
+	s.mu.Unlock()
+
+	log.Printf("video: stopping kmsgrab capture pipeline")
+	close(s.stop)
+	if started {
+		<-s.done
+	}
 	s.freeInputDecode()
 	s.enc.free()
 	CaptureWidth.Store(0)
@@ -236,6 +287,13 @@ func (s *kmsgrabStreamer) initKmsgrab() error {
 	defer deviceDictionary.Free()
 	if err := deviceDictionary.Set("device", s.cfg.CardPath, astiav.NewDictionaryFlags()); err != nil {
 		return fmt.Errorf("video: set kmsgrab device option: %w", err)
+	}
+	// crtc_id makes kmsgrab capture the plane bound to that CRTC (one
+	// enabled CRTC per monitor) instead of the first active plane it finds.
+	if s.crtcID > 0 {
+		if err := deviceDictionary.Set("crtc_id", strconv.FormatInt(s.crtcID, 10), astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set kmsgrab crtc_id option: %w", err)
+		}
 	}
 
 	if err := s.inputFormatContext.OpenInput("-", inputFormat, deviceDictionary); err != nil {
@@ -427,7 +485,7 @@ func (s *kmsgrabStreamer) captureLoop() {
 				patchDRMFrameFormat(s.decodeFrame, s.deepColorFourcc, s.deepColorSwFmt)
 			}
 
-			if err := s.enc.initFilterGraph(s.decodeCodecContext, s.decodeFrame, s.videoStream); err != nil {
+			if err := s.enc.initFilterGraph(frameMetaFromDecode(s.decodeCodecContext, s.decodeFrame, s.videoStream)); err != nil {
 				log.Printf("video: init filter graph: %v", err)
 				s.decodeFrame.Unref()
 				return
@@ -458,6 +516,7 @@ func (s *kmsgrabStreamer) captureLoop() {
 
 				s.pts++
 				s.enc.filteredFrame.SetPts(s.pts)
+				s.enc.prepareFrame(s.enc.filteredFrame)
 
 				if err := s.enc.encodeCodecContext.SendFrame(s.enc.filteredFrame); err != nil {
 					log.Printf("video: send frame to encoder: %v", err)

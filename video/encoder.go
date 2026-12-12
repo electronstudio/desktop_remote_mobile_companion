@@ -14,12 +14,13 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync/atomic"
 
 	"github.com/asticode/go-astiav"
 )
 
 // sourceKind identifies the capture backend. It determines whether the
-// decoder produces hardware frames (which carry a hardware frames context
+// source produces hardware frames (which carry a hardware frames context
 // the filter graph can derive a device from) or software frames (which must
 // be uploaded to a hardware encoder via a device we create ourselves).
 type sourceKind int
@@ -28,6 +29,7 @@ const (
 	sourceKmsgrab sourceKind = iota
 	sourceX11grab
 	sourceDdagrab
+	sourcePipewire
 )
 
 func (k sourceKind) String() string {
@@ -38,38 +40,71 @@ func (k sourceKind) String() string {
 		return "x11grab"
 	case sourceDdagrab:
 		return "ddagrab"
+	case sourcePipewire:
+		return "pipewire"
 	}
 	return "unknown"
 }
 
-// hardwareInput reports whether the source's decoded frames carry a hardware
-// frames context. kmsgrab produces DRM hardware frames; x11grab produces
-// software frames. (ddagrab will produce D3D11 hardware frames, but its
-// backend is not implemented yet.)
+// hardwareInput reports whether the source's frames carry a hardware frames
+// context. kmsgrab produces DRM hardware frames and ddagrab produces D3D11
+// hardware frames; x11grab and pipewire (xdg-desktop-portal + PipeWire, shm
+// buffers) produce software frames.
 func (k sourceKind) hardwareInput() bool {
 	return k == sourceKmsgrab || k == sourceDdagrab
 }
 
-// encoderLabel is the resolved H264 encoder family.
-type encoderLabel string
+type encoderKind struct {
+	label       string
+	codec       string
+	isHardware  bool
+	isLinux     bool
+	isWindows   bool
+	description string
+}
 
-const (
-	encVaapi   encoderLabel = "vaapi"
-	encNvenc   encoderLabel = "nvenc"
-	encLibx264 encoderLabel = "libx264"
+var (
+	encVaapi = encoderKind{
+		label:       "vaapi",
+		codec:       "h264_vaapi",
+		isHardware:  true,
+		isLinux:     true,
+		description: "hardware, AMD/Intel only",
+	}
+	encNvenc = encoderKind{
+		label:       "nvenc",
+		codec:       "h264_nvenc",
+		isHardware:  true,
+		isWindows:   true,
+		isLinux:     true,
+		description: "hardware, Nvidia only",
+	}
+	encAMF = encoderKind{
+		label:       "amf",
+		codec:       "h264_amf",
+		isHardware:  true,
+		isWindows:   true,
+		description: "hardware, AMD only",
+	}
+	encMF = encoderKind{
+		label:       "mf",
+		codec:       "h264_mf",
+		isHardware:  true,
+		isWindows:   true,
+		description: "hardware/software, any GPU",
+	}
+	encLibx264 = encoderKind{
+		label:       "libx264",
+		codec:       "libx264",
+		isHardware:  false,
+		isLinux:     true,
+		isWindows:   true,
+		description: "software",
+	}
+	encNone = encoderKind{}
 )
 
-func (l encoderLabel) codecName() string {
-	switch l {
-	case encVaapi:
-		return "h264_vaapi"
-	case encNvenc:
-		return "h264_nvenc"
-	case encLibx264:
-		return "libx264"
-	}
-	return string(l)
-}
+var encoderKinds = []encoderKind{encVaapi, encNvenc, encAMF, encMF, encLibx264}
 
 // NvidiaGPU reports whether an NVIDIA device is present. It is a best-effort
 // check for /dev/nvidia0, which exists on Linux systems with the NVIDIA
@@ -82,46 +117,62 @@ func NvidiaGPU() bool {
 	return false
 }
 
-func encoderAvailable(label encoderLabel) bool {
-	return astiav.FindEncoderByName(label.codecName()) != nil
+func encoderAvailable(e encoderKind) bool {
+	return astiav.FindEncoderByName(e.codec) != nil
 }
 
 // resolveEncoder picks the encoder for the given source and config.
 //
-// Auto default: h264_nvenc on NVIDIA systems that have it (except kmsgrab,
-// whose DRM frames cannot be fed to nvenc without a fragile vaapi->cuda
-// transfer), else h264_vaapi if available, else libx264. An explicit
-// --video-encoder value is validated against the same availability rules.
-func resolveEncoder(cfg Config, kind sourceKind) (encoderLabel, error) {
+// Auto default on Linux: h264_nvenc on NVIDIA systems that have it (except
+// kmsgrab, whose DRM frames cannot be fed to nvenc without a fragile
+// vaapi->cuda transfer), else h264_vaapi if available, else libx264. With
+// ddagrab (Windows) auto resolves to h264_mf: the Media Foundation transform
+// targets whatever encoder Windows picks for the primary adapter (typically
+// Intel Quick Sync), so no GPU vendor detection is needed. The other Windows
+// hardware encoders (nvenc, amf) remain opt-in via --video-encoder; making
+// auto prefer them over mf is a documented possible future improvement. An
+// explicit --video-encoder value is validated against the availability rules
+// for its source.
+func resolveEncoder(cfg Config, source sourceKind) (encoderKind, error) {
 	requested := cfg.Encoder
-	auto := requested == "" || requested == "auto"
 
-	var label encoderLabel
-	switch {
-	case !auto:
-		switch encoderLabel(requested) {
-		case encVaapi, encNvenc, encLibx264:
-			label = encoderLabel(requested)
+	//// The Windows-only encoders consume D3D11 hardware frames, so they can
+	//// only pair with ddagrab.
+	//windowsOnly := isAMF(requested) || isMF(requested)
+
+	var kind = encNone
+
+	if requested == "" || requested == "auto" {
+		switch {
+		case source == sourceDdagrab:
+			kind = encMF
+		case NvidiaGPU() && encoderAvailable(encNvenc) && source != sourceKmsgrab:
+			kind = encNvenc
+		case encoderAvailable(encVaapi):
+			kind = encVaapi
 		default:
-			return "", fmt.Errorf("video: unsupported encoder %q (want vaapi, nvenc, libx264, auto, or empty)", requested)
+			kind = encLibx264
 		}
-	case NvidiaGPU() && encoderAvailable(encNvenc) && kind != sourceKmsgrab:
-		label = encNvenc
-	case encoderAvailable(encVaapi):
-		label = encVaapi
-	default:
-		label = encLibx264
+	} else {
+		for _, e := range encoderKinds {
+			if e.label == requested {
+				kind = e
+			}
+		}
 	}
 
-	// kmsgrab cannot feed nvenc.
-	if kind == sourceKmsgrab && label == encNvenc {
-		return "", errors.New("video: kmsgrab with nvenc is not supported; use --video-source x11grab")
+	// kmsgrab cannot feed nvenc; the Windows-only encoders require ddagrab.
+	if source == sourceKmsgrab && kind == encNvenc {
+		return encoderKind{}, errors.New("video: kmsgrab with nvenc is not supported; use --video-source x11grab")
 	}
 
-	if !encoderAvailable(label) {
-		return "", fmt.Errorf("video: encoder %s (%s) not available in this ffmpeg build", label, label.codecName())
+	if kind == encNone {
+		return encNone, fmt.Errorf("video: unsupported encoder %q ", requested)
 	}
-	return label, nil
+	if !encoderAvailable(kind) {
+		return encNone, fmt.Errorf("video: encoder %s (%s) not available in this ffmpeg build", kind.label, kind.codec)
+	}
+	return kind, nil
 }
 
 // encoder owns the filter graph and H264 encoder shared across capture
@@ -129,9 +180,9 @@ func resolveEncoder(cfg Config, kind sourceKind) (encoderLabel, error) {
 // its capture loop: it feeds decoded frames into the filter graph and pulls
 // encoded H264 packets out.
 type encoder struct {
-	cfg   Config
-	kind  sourceKind
-	label encoderLabel
+	cfg    Config
+	source sourceKind
+	enc    encoderKind
 
 	// deepColor is set (via setDeepColor) when the capture source feeds a high
 	// bit-depth (10-bit/HDR, 16-bit-per-channel) framebuffer that we patched to
@@ -143,8 +194,9 @@ type encoder struct {
 
 	// hwDeviceContext is created up front for software sources that target a
 	// hardware encoder (x11grab + vaapi/nvenc) so the hwupload filter can
-	// derive frames. It is nil for kmsgrab (the decoder's hardware frames
-	// context drives hwmap) and for libx264 (pure software).
+	// derive frames. It is nil for hardware sources (kmsgrab/ddagrab — the
+	// decoder's hardware frames context drives the filter graph) and for
+	// libx264 (pure software).
 	hwDeviceContext *astiav.HardwareDeviceContext
 
 	filterGraph       *astiav.FilterGraph
@@ -154,6 +206,12 @@ type encoder struct {
 
 	encodeCodecContext *astiav.CodecContext
 	encodePacket       *astiav.Packet
+
+	// forceKeyFrame is set by the RTCP reader when Safari/Chrome sends PLI or
+	// FIR. The capture goroutine consumes it immediately before SendFrame, so
+	// callers never touch FFmpeg concurrently. An atomic flag also coalesces
+	// repeated requests while no new frame is available.
+	forceKeyFrame atomic.Bool
 }
 
 // newEncoder resolves the encoder family, creates any hardware device context
@@ -162,25 +220,25 @@ type encoder struct {
 // are lazy (they need the first decoded/filtered frame, which carries the
 // hardware frames context they borrow).
 func newEncoder(cfg Config, kind sourceKind) (*encoder, error) {
-	label, err := resolveEncoder(cfg, kind)
+	enc, err := resolveEncoder(cfg, kind)
 	if err != nil {
 		return nil, err
 	}
 
 	e := &encoder{
 		cfg:           cfg,
-		kind:          kind,
-		label:         label,
+		source:        kind,
+		enc:           enc,
 		filteredFrame: astiav.AllocFrame(),
 		encodePacket:  astiav.AllocPacket(),
 	}
 
 	// Software sources targeting a hardware encoder need a hardware device
 	// context for the hwupload filter to upload frames to.
-	if !kind.hardwareInput() && (label == encVaapi || label == encNvenc) {
+	if !kind.hardwareInput() && (enc == encVaapi || enc == encNvenc) {
 		var hwType astiav.HardwareDeviceType
 		var device string
-		if label == encVaapi {
+		if enc == encVaapi {
 			hwType = astiav.HardwareDeviceTypeVAAPI
 			device = "" // default VAAPI render node
 		} else {
@@ -190,25 +248,55 @@ func newEncoder(cfg Config, kind sourceKind) (*encoder, error) {
 		hdc, err := astiav.CreateHardwareDeviceContext(hwType, device, nil, 0)
 		if err != nil {
 			e.free()
-			return nil, fmt.Errorf("video: create %s hardware device context: %w", label, err)
+			return nil, fmt.Errorf("video: create %s hardware device context: %w", enc.label, err)
 		}
 		e.hwDeviceContext = hdc
-		log.Printf("video: created %s hardware device context (device %q)", label, device)
+		log.Printf("video: created %s hardware device context (device %q)", enc.label, device)
 	}
 
-	log.Printf("video: encoder selected: %s (source=%s)", label, kind)
-	if cfg.LowPower && label != encVaapi {
-		log.Printf("video: low-power is a vaapi-only option; ignored for %s", label)
+	log.Printf("video: encoder selected: %s (source=%s)", enc.label, kind)
+	if cfg.LowPower && enc != encVaapi {
+		log.Printf("video: low-power is a vaapi-only option; ignored for %s", enc.label)
 	}
 	return e, nil
 }
+
 
 // setDeepColor marks this encoder as receiving a high bit-depth (10-bit/HDR)
 // capture source, so filterGraphDesc inserts a down-conversion stage. It must
 // be called before the first frame builds the filter graph.
 func (e *encoder) setDeepColor(on bool) { e.deepColor = on }
 
-// initFilterGraph builds the filter graph the first time a decoded frame is
+
+// frameMeta describes the raw frames a capture source feeds into the filter
+// graph. The FFmpeg input devices (kmsgrab/x11grab/ddagrab) build it from
+// their decoded frames via frameMetaFromDecode; the pipewire source builds
+// it from the negotiated PipeWire format.
+type frameMeta struct {
+	Width             int
+	Height            int
+	PixelFormat       astiav.PixelFormat
+	SampleAspectRatio astiav.Rational
+	TimeBase          astiav.Rational
+	// HardwareFramesContext is the hardware frames context the source frames
+	// carry; nil for software frames (x11grab, pipewire).
+	HardwareFramesContext *astiav.HardwareFramesContext
+}
+
+// frameMetaFromDecode builds the filter-graph input description from a
+// decoded frame produced by an FFmpeg input device (kmsgrab/x11grab/ddagrab).
+func frameMetaFromDecode(decodeCodecContext *astiav.CodecContext, decodeFrame *astiav.Frame, videoStream *astiav.Stream) frameMeta {
+	return frameMeta{
+		Width:                 decodeCodecContext.Width(),
+		Height:                decodeCodecContext.Height(),
+		PixelFormat:           decodeCodecContext.PixelFormat(),
+		SampleAspectRatio:     decodeCodecContext.SampleAspectRatio(),
+		TimeBase:              videoStream.TimeBase(),
+		HardwareFramesContext: decodeFrame.HardwareFramesContext(),
+	}
+}
+
+// initFilterGraph builds the filter graph the first time a source frame is
 // available. The graph description depends on both the source (hardware vs
 // software input frames) and the encoder (target device + required pixel
 // format).
@@ -223,7 +311,7 @@ func (e *encoder) setDeepColor(on bool) { e.deepColor = on }
 // API manually and attaches the device between create and init, exactly like
 // FFmpeg's own fftools graph_parse(). Hardware sources (kmsgrab) and software
 // encoders (libx264) have no hwupload and keep using FilterGraph.Parse.
-func (e *encoder) initFilterGraph(decodeCodecContext *astiav.CodecContext, decodeFrame *astiav.Frame, videoStream *astiav.Stream) error {
+func (e *encoder) initFilterGraph(m frameMeta) error {
 	if e.filterGraph != nil {
 		return nil
 	}
@@ -257,14 +345,14 @@ func (e *encoder) initFilterGraph(decodeCodecContext *astiav.CodecContext, decod
 
 	params := astiav.AllocBuffersrcFilterContextParameters()
 	defer params.Free()
-	if e.kind.hardwareInput() {
-		params.SetHardwareFramesContext(decodeFrame.HardwareFramesContext())
+	if m.HardwareFramesContext != nil {
+		params.SetHardwareFramesContext(m.HardwareFramesContext)
 	}
-	params.SetWidth(decodeCodecContext.Width())
-	params.SetHeight(decodeCodecContext.Height())
-	params.SetPixelFormat(decodeCodecContext.PixelFormat())
-	params.SetSampleAspectRatio(decodeCodecContext.SampleAspectRatio())
-	params.SetTimeBase(videoStream.TimeBase())
+	params.SetWidth(m.Width)
+	params.SetHeight(m.Height)
+	params.SetPixelFormat(m.PixelFormat)
+	params.SetSampleAspectRatio(m.SampleAspectRatio)
+	params.SetTimeBase(m.TimeBase)
 
 	if err := e.buffersrcContext.SetParameters(params); err != nil {
 		return fmt.Errorf("video: set buffersrc params: %w", err)
@@ -283,7 +371,7 @@ func (e *encoder) initFilterGraph(decodeCodecContext *astiav.CodecContext, decod
 	inputs.SetPadIdx(0)
 	inputs.SetNext(nil)
 
-	filterDesc := e.filterGraphDesc(decodeCodecContext.Width())
+	filterDesc := e.filterGraphDesc(m.Width)
 	if e.hwDeviceContext != nil {
 		// Software source -> hardware encoder: the graph contains hwupload,
 		// which needs the device set before its init. Parse initializes too
@@ -318,7 +406,7 @@ func (e *encoder) filterGraphDesc(srcWidth int) string {
 	}
 
 	switch {
-	case e.kind == sourceKmsgrab && e.deepColor && e.label == encVaapi:
+	case e.source == sourceKmsgrab && e.deepColor && e.enc == encVaapi:
 		// Deep-color (10-bit/HDR) framebuffer patched to a 16-bit-per-channel
 		// software format. VAAPI can import that directly, but only via hwupload
 		// from a software frame (hwmap cannot reinterpret the DRM_PRIME layer),
@@ -328,7 +416,7 @@ func (e *encoder) filterGraphDesc(srcWidth int) string {
 		}
 		return "hwdownload,hwupload=derive_device=vaapi,scale_vaapi=format=nv12"
 
-	case e.kind == sourceKmsgrab && e.deepColor && e.label == encLibx264:
+	case e.source == sourceKmsgrab && e.deepColor && e.enc == encLibx264:
 		// Download the deep-color frame to the CPU and convert to 8-bit NV12 for
 		// software encoding.
 		if capped {
@@ -336,13 +424,13 @@ func (e *encoder) filterGraphDesc(srcWidth int) string {
 		}
 		return "hwdownload,format=nv12"
 
-	case e.kind == sourceKmsgrab && e.label == encVaapi:
+	case e.source == sourceKmsgrab && e.enc == encVaapi:
 		if capped {
 			return fmt.Sprintf("hwmap=derive_device=vaapi,scale_vaapi=w=%d:format=nv12", e.cfg.MaxWidth)
 		}
 		return "hwmap=derive_device=vaapi,scale_vaapi=format=nv12"
 
-	case e.kind == sourceKmsgrab && e.label == encLibx264:
+	case e.source == sourceKmsgrab && e.enc == encLibx264:
 		// Download the vaapi frame to the CPU for software encoding.
 		base := "hwmap=derive_device=vaapi,scale_vaapi=format=nv12"
 		if capped {
@@ -350,26 +438,85 @@ func (e *encoder) filterGraphDesc(srcWidth int) string {
 		}
 		return base + ",hwdownload,format=yuv420p"
 
-	case e.kind == sourceX11grab && e.label == encLibx264:
+	// x11grab and pipewire both feed software frames, so they share filter
+	// graphs: convert in software for libx264, upload to the encoder's
+	// hardware device for vaapi/nvenc.
+	case (e.source == sourceX11grab || e.source == sourcePipewire) && e.enc == encLibx264:
 		if capped {
 			return fmt.Sprintf("scale=%s,format=yuv420p", width())
 		}
 		return "format=yuv420p"
 
-	case e.kind == sourceX11grab && e.label == encVaapi:
+	case (e.source == sourceX11grab || e.source == sourcePipewire) && e.enc == encVaapi:
 		if capped {
 			return fmt.Sprintf("scale=%s,format=nv12,hwupload=derive_device=vaapi", width())
 		}
 		return "format=nv12,hwupload=derive_device=vaapi"
 
-	case e.kind == sourceX11grab && e.label == encNvenc:
+	case (e.source == sourceX11grab || e.source == sourcePipewire) && e.enc == encNvenc:
 		if capped {
 			return fmt.Sprintf("scale=%s,format=nv12,hwupload=derive_device=cuda", width())
 		}
 		return "format=nv12,hwupload=derive_device=cuda"
+
+	case e.source == sourceDdagrab && e.enc == encNvenc:
+		// ddagrab frames live on the D3D11 device; upload them to CUDA for
+		// nvenc via hwmap.
+		if capped {
+			return fmt.Sprintf("hwmap=derive_device=cuda,scale_cuda=w=%d:format=nv12", e.cfg.MaxWidth)
+		}
+		return "hwmap=derive_device=cuda,scale_cuda=format=nv12"
+
+	case e.source == sourceDdagrab && e.enc == encAMF:
+		// h264_amf consumes D3D11 frames natively; convert BGRA to NV12 on
+		// the GPU via the D3D11 video processor (--video-width scaling is
+		// Linux-only).
+		return "scale_d3d11=format=nv12"
+
+	case e.source == sourceDdagrab && e.enc == encMF:
+		// h264_mf does NOT understand D3D11 hardware frames (it only accepts
+		// software NV12/YUV420p; MF MFTs that take D3D11 surfaces always do
+		// so inside their own device-context types) and scale_d3d11 fails on
+		// many D3D11 devices (its RENDER_TARGET|VIDEO_ENCODER output texture
+		// is rejected with E_INVALIDARG by WARP/feature-level-9 drivers and
+		// some hybrid-GPU setups), so download to software BGRA (the frame's
+		// native sw format — this device does not implement NV12 download as
+		// a textured read, hence "Invalid output format nv12") and let the
+		// MFT convert to NV12 and upload internally. This mirrors the widely
+		// used
+		//  ffmpeg -f lavfi -i "ddagrab,hwdownload,format=bgra" -c:v h264_mf
+		// pipeline. An explicit software format=nv12 converts BGRA to NV12
+		// (h264_mf requires NV12 or YUV420P input).
+		return "hwdownload,format=bgra,format=nv12"
+
+	case e.source == sourceDdagrab && e.enc == encLibx264:
+		// Download the D3D11 frame to the CPU for software encoding. As for
+		// h264_mf above, download in the native BGRA and convert in software.
+		if capped {
+			return fmt.Sprintf("hwdownload,format=bgra,scale=w=%d:h=-2:format=yuv420p", e.cfg.MaxWidth)
+		}
+		return "hwdownload,format=bgra,format=yuv420p"
 	}
 
 	return ""
+}
+
+// requestKeyFrame asks the capture goroutine to encode the next frame as an
+// IDR. It is nonblocking and safe to call before Start, during capture, or
+// while Stop is tearing down the stream.
+func (e *encoder) requestKeyFrame() {
+	e.forceKeyFrame.Store(true)
+}
+
+// prepareFrame applies any pending keyframe request. Always reset PictureType
+// when no request is pending: filteredFrame is reused, and leaving I set would
+// otherwise risk turning every subsequent frame into a keyframe.
+func (e *encoder) prepareFrame(f *astiav.Frame) {
+	if e.forceKeyFrame.Swap(false) {
+		f.SetPictureType(astiav.PictureTypeI)
+	} else {
+		f.SetPictureType(astiav.PictureTypeNone)
+	}
 }
 
 // initEncoder opens the H264 encoder the first time a filtered frame is
@@ -380,9 +527,9 @@ func (e *encoder) initEncoder() error {
 		return nil
 	}
 
-	enc := astiav.FindEncoderByName(e.label.codecName())
+	enc := astiav.FindEncoderByName(e.enc.codec)
 	if enc == nil {
-		return fmt.Errorf("video: encoder %s not found", e.label.codecName())
+		return fmt.Errorf("video: encoder %s not found", e.enc.codec)
 	}
 
 	e.encodeCodecContext = astiav.AllocCodecContext(enc)
@@ -396,6 +543,13 @@ func (e *encoder) initEncoder() error {
 	e.encodeCodecContext.SetTimeBase(astiav.NewRational(1, e.cfg.FrameRate))
 	e.encodeCodecContext.SetFramerate(astiav.NewRational(e.cfg.FrameRate, 1))
 
+	// h264_mf: request low-latency mode (CODECAPI_AVLowLatencyMode) via the
+	// generic codec flag; FF_DISABLE_AUTODETECT keeps mfenc from probing
+	// unrelated output profiles slower.
+	if e.enc == encMF {
+		e.encodeCodecContext.SetFlags(e.encodeCodecContext.Flags().Add(astiav.CodecContextFlagLowDelay))
+	}
+
 	// Keyframe interval. H264 P-frames are deltas against the previous
 	// frame, so without periodic keyframes a single lost RTP packet freezes
 	// the video forever (and a mid-stream joiner can never start decoding).
@@ -403,18 +557,22 @@ func (e *encoder) initEncoder() error {
 	// for nvenc, whose default GOP is effectively unbounded (one keyframe at
 	// the very start, then P-frames forever); libvaapi already defaults its
 	// GOP to the framerate, but set it explicitly for consistency.
+	//
+	// h264_mf is safe to include: mfenc.c maps any non-default gop_size
+	// onto CODECAPI_AVEncMPVGOPSize, which Media Foundation H264 MFTs
+	// support.
 	e.encodeCodecContext.SetGopSize(e.cfg.FrameRate * 2)
 
-	// Hardware encoders borrow the VAAPI/CUDA hardware frames context
+	// Hardware encoders borrow the VAAPI/CUDA/D3D11 hardware frames context
 	// produced by the filter graph; the encoder derives its device from it.
 	// libx264 is pure software and needs no hardware context.
-	if e.label == encVaapi || e.label == encNvenc {
+	if e.enc.isHardware {
 		e.encodeCodecContext.SetHardwareFramesContext(e.filteredFrame.HardwareFramesContext())
 	}
 
 	opts := astiav.NewDictionary()
 	defer opts.Free()
-	switch e.label {
+	switch e.enc {
 	case encVaapi:
 		if err := opts.Set("qp", fmt.Sprintf("%d", e.cfg.QP), astiav.NewDictionaryFlags()); err != nil {
 			return fmt.Errorf("video: set qp option: %w", err)
@@ -453,6 +611,45 @@ func (e *encoder) initEncoder() error {
 		if err := opts.Set("delay", "0", astiav.NewDictionaryFlags()); err != nil {
 			return fmt.Errorf("video: set delay option: %w", err)
 		}
+	case encAMF:
+		// Ultra-low-latency usage, constant QP (lower means higher quality),
+		// and no B-frames. repeat_headers inserts SPS/PPS into every
+		// keyframe so the browser can start decoding mid-stream; the default
+		// header_insertion_mode (gop) only inserts them on GOP boundaries,
+		// which matches our ~2s GOP and keeps the payload small.
+		if err := opts.Set("usage", "ultralowlatency", astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set usage option: %w", err)
+		}
+		if err := opts.Set("rc", "cqp", astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set rc option: %w", err)
+		}
+		if err := opts.Set("qp_i", fmt.Sprintf("%d", e.cfg.QP), astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set qp_i option: %w", err)
+		}
+		if err := opts.Set("qp_p", fmt.Sprintf("%d", e.cfg.QP), astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set qp_p option: %w", err)
+		}
+		if err := opts.Set("bf", "0", astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set bf option: %w", err)
+		}
+		if err := opts.Set("repeat_headers", "1", astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set repeat_headers option: %w", err)
+		}
+	case encMF:
+		// FFmpeg's Media Foundation wrapper has no "low_latency"/repeat-
+		// header options: low latency is requested via the generic
+		// AV_CODEC_FLAG_LOW_DELAY codec flag (set before Open above) and SPS/
+		// PPS are emitted by the MFT itself on keyframes (mfenc.c only puts
+		// them in extradata for the MP4-style muxers).
+		if err := opts.Set("rate_control", "u_vbr", astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set rate_control option: %w", err)
+		}
+		if err := opts.Set("quality", fmt.Sprintf("%d", clampInt(100-e.cfg.QP*2, 0, 100)), astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set quality option: %w", err)
+		}
+		if err := opts.Set("hw_encoding", "1", astiav.NewDictionaryFlags()); err != nil {
+			return fmt.Errorf("video: set hw_encoding option: %w", err)
+		}
 	case encLibx264:
 		// Ultrafast + zerolatency minimises encode latency and CPU; crf is
 		// quality (lower is better); baseline profile is WebRTC-friendly.
@@ -471,14 +668,29 @@ func (e *encoder) initEncoder() error {
 		if err := opts.Set("profile", "baseline", astiav.NewDictionaryFlags()); err != nil {
 			return fmt.Errorf("video: set profile option: %w", err)
 		}
+	default:
+		return fmt.Errorf("video: unhandled video encoder type: %s", e.enc.codec)
 	}
 
 	if err := e.encodeCodecContext.Open(enc, opts); err != nil {
-		return fmt.Errorf("video: open %s encoder: %w", e.label.codecName(), err)
+		return fmt.Errorf("video: open %s encoder: %w", e.enc.codec, err)
 	}
 	log.Printf("video: %s encoder opened (%dx%d, timebase %s)",
-		e.label.codecName(), e.encodeCodecContext.Width(), e.encodeCodecContext.Height(), e.encodeCodecContext.TimeBase().String())
+		e.enc.codec, e.encodeCodecContext.Width(), e.encodeCodecContext.Height(), e.encodeCodecContext.TimeBase().String())
 	return nil
+}
+
+// clampInt clamps v to [lo, hi]. Used to map the QP-style quality setting
+// onto h264_mf's 0..100 quality property (a higher quality property means
+// higher quality, the opposite of QP).
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // free releases the filter graph, encoder, hardware device context and the
