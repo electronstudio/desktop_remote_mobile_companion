@@ -209,6 +209,9 @@ If you installed the Debian or Arch package, setcap will be done automatically. 
 tarball, run `inara_gui` and press 'fix permissions' to run setcap.
 
 If you are capturing video via pipewire then Inara doesn't need this permission and will drop it automatically.
+On desktops whose portal supports virtual displays (such as GNOME), the screen-share dialog also lets you
+create a virtual display instead of sharing an existing monitor. The virtual display is removed when capture
+stops; no additional Inara setting is needed.
 
 ### Video encoding
 

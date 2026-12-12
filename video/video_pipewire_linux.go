@@ -16,7 +16,7 @@
 //   - pipewire_linux.c + pipewire_cgo_linux.go: a libpipewire client stream
 //     connected to the portal's remote/node, negotiating raw 32/24-bit RGB
 //     frames over shared memory. Dequeued PipeWire buffers pass through a
-//     bounded (drop-oldest) queue as zero-copy handles; the capture loop
+//     single-slot latest-frame queue as zero-copy handles; the capture loop
 //     performs the single per-frame memcpy — straight into the AVFrame that
 //     feeds the filter graph — and then returns the buffer to the stream.
 //     Negotiation reports the compositor's chosen delivery frame rate, which

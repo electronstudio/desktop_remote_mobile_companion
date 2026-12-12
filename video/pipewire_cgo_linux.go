@@ -172,6 +172,20 @@ func (c *pwCapture) destroy() {
 	}
 }
 
+// pwFrameLayout calls the same native chunk validator used by the capture
+// callback. Keeping this small wrapper allows the C overflow/bounds arithmetic
+// to be regression-tested without a live PipeWire daemon.
+func pwFrameLayout(width, height, maxsize, chunkOffset, chunkSize uint32,
+	stride, flags int32, bytesPerPixel int) (uint64, bool) {
+	var offset C.size_t
+	rc := C.inara_pw_frame_layout(
+		C.uint32_t(width), C.uint32_t(height), C.uint32_t(maxsize),
+		C.uint32_t(chunkOffset), C.uint32_t(chunkSize), C.int32_t(stride),
+		C.int32_t(flags), C.int(bytesPerPixel), &offset,
+	)
+	return uint64(offset), rc == 0
+}
+
 // pwPixelFormat maps the bridge format enum to the equivalent FFmpeg pixel
 // format. All advertised formats are 32/24-bit RGB variants.
 func pwPixelFormat(f C.enum_inara_pw_format) (astiav.PixelFormat, error) {

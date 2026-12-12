@@ -5,8 +5,8 @@
 // the boundary.
 //
 // Frames are NOT copied on the PipeWire thread-loop thread. The process
-// event stashes the dequeued PipeWire buffer into a bounded (drop-oldest)
-// queue of inara_pw_raw_frame handles; the consumer copies the frame
+// event stashes the dequeued PipeWire buffer into a single-slot
+// latest-frame queue of inara_pw_raw_frame handles; the consumer copies the frame
 // exactly once — directly into its own destination buffer — with
 // inara_pw_copy_frame, and returns the PipeWire buffer to the stream with
 // inara_pw_raw_frame_release. The bridge stays FFmpeg-free: consumers pass
@@ -46,6 +46,17 @@ enum inara_pw_format {
 	INARA_PW_FORMAT_RGB,
 	INARA_PW_FORMAT_BGR
 };
+
+// inara_pw_frame_layout validates that one packed RGB frame can be copied
+// from a PipeWire shared-memory chunk without leaving the valid data or its
+// mapping. On success returns 0 and stores the normalized chunk offset;
+// returns -1 for corrupt/empty, wrapped, overflowing, short or otherwise
+// unsupported layouts. chunk_flags uses SPA_CHUNK_FLAG_* values.
+int inara_pw_frame_layout(uint32_t width, uint32_t height,
+			  uint32_t maxsize, uint32_t chunk_offset,
+			  uint32_t chunk_size, int32_t chunk_stride,
+			  int32_t chunk_flags, int bytes_per_pixel,
+			  size_t *offset);
 
 // inara_pw_open connects to the PipeWire remote on remote_fd (duplicated
 // internally; the caller keeps ownership), creates a capture stream to

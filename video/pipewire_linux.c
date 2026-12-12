@@ -2,8 +2,8 @@
 // pipewire_linux.h for the API contract. The structure follows the PipeWire
 // video capture examples (and the wlrobs plugin): a pw_thread_loop runs the
 // PipeWire protocol on its own thread; stream event callbacks (which run on
-// that thread) stash dequeued buffers into a bounded queue; the consumer
-// copies and releases them, unblocking the compositor. Frame pixel data is
+// that thread) stash dequeued buffers into a single-slot latest-frame queue;
+// the consumer copies and releases them, unblocking the compositor. Frame pixel data is
 // copied exactly once per frame (in inara_pw_copy_frame, on the consumer's
 // thread, e.g. straight into an AVFrame) instead of once on the PipeWire
 // thread and again on the consumer's.
@@ -30,6 +30,11 @@ struct inara_pw_raw_frame {
 	enum inara_pw_format format;
 };
 
+// Keep at most one frame waiting behind the frame currently being encoded.
+// Holding several buffers adds capture latency and backpressures Mutter's
+// virtual-monitor frame clock; replace the pending frame instead.
+#define INARA_PW_QUEUE_CAPACITY 1
+
 struct inara_pw {
 	struct pw_thread_loop *loop;
 	struct pw_context *context;
@@ -46,13 +51,13 @@ struct inara_pw {
 	enum inara_pw_format fmt;
 	bool have_format;
 
-	// Bounded frame queue: the process event pushes, inara_pw_read_raw
-	// pops. When full, the oldest queued frame is dropped (its buffer is
-	// returned to the stream immediately): a slow consumer should lag the
-	// capture rather than stall the compositor or eat memory.
+	// Latest-frame queue: the process event pushes, inara_pw_read_raw pops.
+	// When the slot is occupied, the older pending frame is dropped (its
+	// buffer is returned to the stream immediately): a slow consumer gets
+	// the newest pixels without stalling the compositor or building latency.
 	pthread_mutex_t qmutex;
 	pthread_cond_t qcond;
-	inara_pw_raw_frame *queue[4];
+	inara_pw_raw_frame *queue[INARA_PW_QUEUE_CAPACITY];
 	int qhead, qtail, qcount;
 	char *error; // strdup'd stream error; set once
 	bool stopping;
@@ -65,11 +70,11 @@ static void queue_push_locked(inara_pw *pw, inara_pw_raw_frame *f)
 		inara_pw_raw_frame *old = pw->queue[pw->qhead];
 		pw_stream_queue_buffer(pw->stream, old->buf);
 		free(old);
-		pw->qhead = (pw->qhead + 1) % 4;
+		pw->qhead = (pw->qhead + 1) % INARA_PW_QUEUE_CAPACITY;
 		pw->qcount--;
 	}
 	pw->queue[pw->qtail] = f;
-	pw->qtail = (pw->qtail + 1) % 4;
+	pw->qtail = (pw->qtail + 1) % INARA_PW_QUEUE_CAPACITY;
 	pw->qcount++;
 	pthread_cond_signal(&pw->qcond);
 }
@@ -90,6 +95,44 @@ static enum inara_pw_format map_spa_format(enum spa_video_format f)
 static int format_bytes_per_pixel(enum inara_pw_format f)
 {
 	return (f == INARA_PW_FORMAT_RGB || f == INARA_PW_FORMAT_BGR) ? 3 : 4;
+}
+
+int inara_pw_frame_layout(uint32_t width, uint32_t height,
+			  uint32_t maxsize, uint32_t chunk_offset,
+			  uint32_t chunk_size, int32_t chunk_stride,
+			  int32_t chunk_flags, int bytes_per_pixel,
+			  size_t *offset)
+{
+	if (offset == NULL || width == 0 || height == 0 || maxsize == 0 ||
+	    bytes_per_pixel <= 0 || chunk_stride <= 0 ||
+	    (chunk_flags & (SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY)) != 0)
+		return -1;
+
+	// A chunk can contain padding after each row, including the last. The
+	// copy reads width*bpp bytes from every row, so only that many bytes of
+	// the final stride are required. Compute that exact final-byte extent
+	// with overflow checks instead of assuming stride*height is sufficient.
+	if ((size_t)width > SIZE_MAX / (size_t)bytes_per_pixel)
+		return -1;
+	const size_t row = (size_t)width * (size_t)bytes_per_pixel;
+	if ((size_t)chunk_stride < row)
+		return -1;
+	if ((size_t)(height - 1) > (SIZE_MAX - row) / (size_t)chunk_stride)
+		return -1;
+	const size_t needed = (size_t)(height - 1) * (size_t)chunk_stride + row;
+
+	// SPA defines offset modulo maxsize and clamps size to maxsize. A video
+	// frame whose rows wrap around the mapping is not contiguous and is
+	// dropped; accepting it here would make the row-wise memcpy read outside
+	// the allocation. chunk_size is producer-provided valid-data length and
+	// can be smaller than a full frame, particularly during renegotiation.
+	const size_t start = (size_t)chunk_offset % (size_t)maxsize;
+	const size_t valid = chunk_size < maxsize ? chunk_size : maxsize;
+	if (needed > valid || needed > (size_t)maxsize - start)
+		return -1;
+
+	*offset = start;
+	return 0;
 }
 
 static void on_param_changed(void *userdata, uint32_t id,
@@ -165,11 +208,25 @@ static void on_process(void *userdata)
 	}
 	struct spa_data *d0 = &buf->datas[0];
 	struct spa_chunk *chunk = d0->chunk;
-	if (chunk == NULL || chunk->stride <= 0 ||
-	    chunk->offset >= d0->maxsize ||
-	    chunk->offset + chunk->size > d0->maxsize) {
-		// Negative strides (vertically flipped images) are rare in
-		// screen capture; drop such frames rather than flipping them.
+	if (chunk == NULL) {
+		pw_stream_queue_buffer(pw->stream, b);
+		return;
+	}
+
+	// Never trust the negotiated dimensions alone to size the copy: a
+	// producer can supply corrupt, empty or short chunks while a virtual
+	// display is being created or the format is renegotiated. Negative
+	// strides (vertically flipped images) are also rejected rather than
+	// flipping them.
+	size_t offset;
+	if (inara_pw_frame_layout(width, height, d0->maxsize, chunk->offset,
+				  chunk->size, chunk->stride, chunk->flags,
+				  format_bytes_per_pixel(fmt), &offset) < 0) {
+		if (getenv("INARA_PW_DEBUG") != NULL)
+			fprintf(stderr,
+				"pipewire: dropping invalid chunk: %ux%u bpp=%d flags=%#x offset=%u size=%u maxsize=%u stride=%d\n",
+				width, height, format_bytes_per_pixel(fmt), chunk->flags,
+				chunk->offset, chunk->size, d0->maxsize, chunk->stride);
 		pw_stream_queue_buffer(pw->stream, b);
 		return;
 	}
@@ -180,7 +237,7 @@ static void on_process(void *userdata)
 		return;
 	}
 	f->buf = b;
-	f->src = (const uint8_t *)d0->data + chunk->offset;
+	f->src = (const uint8_t *)d0->data + offset;
 	f->stride = chunk->stride;
 	f->width = width;
 	f->height = height;
@@ -420,7 +477,7 @@ int inara_pw_read_raw(inara_pw *pw, inara_pw_raw_frame **out, char **errmsg)
 	for (;;) {
 		if (pw->qcount > 0) {
 			inara_pw_raw_frame *f = pw->queue[pw->qhead];
-			pw->qhead = (pw->qhead + 1) % 4;
+			pw->qhead = (pw->qhead + 1) % INARA_PW_QUEUE_CAPACITY;
 			pw->qcount--;
 			pthread_mutex_unlock(&pw->qmutex);
 			*out = f;
@@ -511,7 +568,7 @@ void inara_pw_destroy(inara_pw *pw)
 	pthread_mutex_lock(&pw->qmutex);
 	while (pw->qcount > 0) {
 		free(pw->queue[pw->qhead]);
-		pw->qhead = (pw->qhead + 1) % 4;
+		pw->qhead = (pw->qhead + 1) % INARA_PW_QUEUE_CAPACITY;
 		pw->qcount--;
 	}
 	pthread_mutex_unlock(&pw->qmutex);

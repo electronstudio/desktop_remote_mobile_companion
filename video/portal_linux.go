@@ -39,9 +39,13 @@ const (
 	portalRequestIf    = "org.freedesktop.portal.Request"
 	portalSessionIf    = "org.freedesktop.portal.Session"
 
-	// portalSourceTypeMonitor is the ScreenCast SelectSources "types" value
-	// for (whole) monitors. Windows and virtual sources are not offered.
-	portalSourceTypeMonitor = 1
+	// ScreenCast SelectSources "types" values. Inara offers existing
+	// monitors and, when the portal supports them, new virtual monitors.
+	// Window capture is deliberately not offered.
+	portalSourceTypeMonitor uint32 = 1
+	portalSourceTypeWindow  uint32 = 2
+	portalSourceTypeVirtual uint32 = 4
+
 	// portalCursorModeEmbedded asks the compositor to draw the cursor into
 	// the captured frames (like ddagrab's default draw_mouse).
 	portalCursorModeEmbedded = 2
@@ -88,6 +92,7 @@ func openScreenCastPortal() (*portalSession, error) {
 // OpenPipeWireRemote, populating NodeID/RemoteFD/CaptureSize.
 func (p *portalSession) negotiate() error {
 	portal := p.conn.Object(portalDestination, portalObjectPath)
+	sourceTypes := portalRequestedSourceTypes(portal)
 
 	// CreateSession.
 	results, err := p.callWithResponse(portal, portalScreencastIf+".CreateSession",
@@ -105,13 +110,14 @@ func (p *portalSession) negotiate() error {
 	}
 	p.sessionPath = dbus.ObjectPath(sessionHandle)
 
-	// SelectSources: one monitor, cursor drawn into the frames. No
+	// SelectSources: one existing or virtual monitor, cursor drawn into the
+	// frames. The desktop's share dialog lets the user make the choice. No
 	// persist_mode/restore_token: sharing must be confirmed every run.
 	if _, err := p.callWithResponse(portal, portalScreencastIf+".SelectSources",
 		p.sessionPath,
 		map[string]dbus.Variant{
 			"handle_token": dbus.MakeVariant(portalToken()),
-			"types":        dbus.MakeVariant(uint32(portalSourceTypeMonitor)),
+			"types":        dbus.MakeVariant(sourceTypes),
 			"multiple":     dbus.MakeVariant(false),
 			"cursor_mode":  dbus.MakeVariant(uint32(portalCursorModeEmbedded)),
 		}); err != nil {
@@ -152,6 +158,33 @@ func (p *portalSession) negotiate() error {
 	}
 	p.RemoteFD = int(fd)
 	return nil
+}
+
+// portalRequestedSourceTypes returns the source types to offer in the share
+// dialog. AvailableSourceTypes is advisory: older/broken portals that do not
+// expose a usable value retain the historical monitor-only behavior.
+func portalRequestedSourceTypes(portal dbus.BusObject) uint32 {
+	property, err := portal.GetProperty(portalScreencastIf + ".AvailableSourceTypes")
+	if err != nil {
+		return portalSourceTypeMonitor
+	}
+	available, ok := property.Value().(uint32)
+	if !ok {
+		return portalSourceTypeMonitor
+	}
+	return portalSelectSourceTypes(available)
+}
+
+// portalSelectSourceTypes excludes windows and avoids requesting unsupported
+// source types (SelectSources may only be called once, so there is no retry).
+// MONITOR is the portal API's default and the safe fallback when neither
+// useful type is advertised.
+func portalSelectSourceTypes(available uint32) uint32 {
+	requested := available & (portalSourceTypeMonitor | portalSourceTypeVirtual)
+	if requested == 0 {
+		return portalSourceTypeMonitor
+	}
+	return requested
 }
 
 // callWithResponse calls a portal method that returns a Request object and
